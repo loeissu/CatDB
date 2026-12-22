@@ -8,8 +8,8 @@
 ## 📦 下载安装
 
 - **最新版本**：<https://github.com/loeissu/CatDB/releases/latest>
-- **v2.5.0**：<https://github.com/loeissu/CatDB/releases/tag/v2.5.0>
-  - 直接下载 Windows 单文件：`CatDB_Windows_v2.5.0.exe`（由 GitHub Actions 在 `windows-latest` 自动跑测试并构建，见 `.github/workflows/build.yml`）。
+- **v2.5.1（当前冻结版）**：<https://github.com/loeissu/CatDB/releases/tag/v2.5.1>
+  - 直接下载 Windows 单文件：`CatDB_Windows_v2.5.1.exe`（由 GitHub Actions 在 `windows-latest` 自动跑测试并构建，见 `.github/workflows/build.yml`）。
 
 ---
 

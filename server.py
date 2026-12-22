@@ -70,7 +70,7 @@ try:
 except ImportError:
     webview = None
 
-__version__ = "2.5.0"
+__version__ = "2.5.1"
 
 # 兼容 Windows 打包后控制台默认 GBK 编码，避免输出 emoji 时 UnicodeEncodeError
 try:
@@ -1618,9 +1618,71 @@ def registry_set_autostart(enable):
     finally:
         winreg.CloseKey(key)
 
+def autostart_launcher_path():
+    """开机自启包装脚本路径（放在持久化的配置目录，不放临时目录）。"""
+    return os.path.join(catdb_config_dir(), 'start-catdb.vbs')
+
+
+def ensure_autostart_launcher():
+    """生成隐藏启动包装脚本，先把 TEMP/TMP 固定到配置目录下的 runtime，再启动 EXE。
+
+    背景：PyInstaller 单文件模式把 _MEIPASS 解压到 TEMP；Windows 清理 %TEMP% 时，
+    运行中的资源（www/index.html 等）会消失，造成历史 v2.3.1 的 500/启动异常。
+    自启开关不能覆盖掉这个保护，因此由程序自己生成/维护包装脚本。
+    仅 Windows 打包版生效；非打包/非 Windows/生成失败时返回 None，由调用方回退直接启动。
+    """
+    if platform.system() != 'Windows' or not getattr(sys, 'frozen', False):
+        return None
+    cfg_dir = catdb_config_dir()
+    runtime_dir = os.path.join(cfg_dir, 'runtime')
+    os.makedirs(runtime_dir, exist_ok=True)
+    exe = os.path.abspath(sys.executable)
+    vbs_path = autostart_launcher_path()
+    tmp_path = vbs_path + '.tmp'
+
+    def q(s):
+        return str(s).replace('"', '""')
+
+    lines = [
+        'Option Explicit',
+        'Dim sh, env',
+        'Set sh = CreateObject("WScript.Shell")',
+        'Set env = sh.Environment("PROCESS")',
+        'env("TEMP") = "%s"' % q(runtime_dir),
+        'env("TMP") = "%s"' % q(runtime_dir),
+        'sh.Run """%s"" --minimized", 0, False' % q(exe),
+        '',
+    ]
+    try:
+        # WSH 原生支持 UTF-16 LE + BOM 的 Unicode .vbs，中文用户名/路径也能正常启动
+        with open(tmp_path, 'w', encoding='utf-16', newline='') as f:
+            f.write('\r\n'.join(lines))
+        os.replace(tmp_path, vbs_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    logger.info('开机自启启动脚本: %s', vbs_path)
+    return vbs_path
+
+
 def autostart_command():
-    """自启动命令行：打包后为 exe --minimized；源码运行为 python server.py --minimized"""
+    """自启动命令行。
+
+    Windows 打包版优先使用自带的隐藏 VBS 包装脚本（固定 TEMP/TMP + 无黑窗）；
+    脚本创建失败时才回退为直接启动 exe --minimized。
+    源码运行仍为 python server.py --minimized。
+    """
     if getattr(sys, 'frozen', False):
+        if platform.system() == 'Windows':
+            try:
+                launcher = ensure_autostart_launcher()
+                if launcher:
+                    return f'wscript.exe "{launcher}"'
+            except Exception as e:
+                logger.warning('生成开机自启启动脚本失败，回退直接启动: %s', e)
         return f'"{sys.executable}" --minimized'
     py = sys.executable
     script = os.path.abspath(__file__)

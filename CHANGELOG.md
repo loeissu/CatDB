@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.5.1] - 2026-12-23
+
+### Fixed（冻结前最后补丁）
+- **桌面端「开机自启」开关会覆盖安全启动脚本，可能让 `_MEI` 临时目录被清理的历史崩溃复发**：
+  - 根因：本机为避免 `%TEMP%` 被 Windows 清理后 `_MEIPASS/www` 消失，使用 `start-catdb.vbs` 固定 `TEMP/TMP` 到 `D:\CatDB\runtime`；但程序内的 `autostart_command()` 仍直接写入 `"CatDB.exe" --minimized`，在界面切换一次自启就会覆盖该包装。
+  - 修复：Windows 打包版开启自启时，程序自带生成/维护 `%APPDATA%\CatDB\start-catdb.vbs`（UTF-16 LE + BOM，兼容中文用户名/路径），先把 `TEMP/TMP` 固定到 `%APPDATA%\CatDB\runtime` 再 `--minimized` 隐藏启动 EXE；注册表 Run 写入 `wscript.exe "<脚本>"`。仅当生成失败时回退直接启动 EXE；非 Windows / 源码运行保持原行为。
+  - 本机原 `D:\CatDB\start-catdb.vbs` 同步更新到 v2.5.1 启动路径，注册表切换到程序生成的 AppData 包装脚本，重启验证通过。
+- **手机端点击快捷键时，节流计时器里尚未发出的最后一段文字可能在快捷键之后才上屏**：
+  - 根因：`onHotkeyClick()` 先 `ws.send(shortcut)`，随后 `input.blur()` 才触发 `flushTextNow()`；例如快速点「全选 / 复制」时可能先执行快捷键、再把尾沿文字补齐，复制内容漏掉最后几个字。
+  - 修复：发送非「清空」快捷键前先 `flushTextNow()` 补齐尾沿文字（回车动作仍走「补齐 → 清空输入框 → 电脑回车」流程；清空动作不补发旧文字）。
+- **测试**：57 → 59 条；新增安全自启 VBS 包装（TEMP/TMP、UTF-16、隐藏启动、回退）与快捷键先补齐后发送顺序的回归用例。
+
 ## [2.5.0] - 2026-12-23
 
 ### Fixed（低延迟同步追加 · 2026-12-23）
@@ -85,7 +97,7 @@
 - **「一键放行」提权分支必然失败却报成功**：`ShellExecuteW` 的 lpFile 已是 `netsh`，lpParameters 里又重复传了一次；规则名含空格未加引号被拆成 3 段。改为 `list2cmdline` 正确构造，并在提权后**复查规则是否真的建立**再报成功。
 - **端口顺延越过防火墙放行范围**：端口探测上限由 20 钳制为 11（5000–5010），与规则范围共用同一常量。
 - **持久化热键重启后永远回退 f9**：`--hotkey` 默认值改为 None，让 config.json 里的用户设置能生效。
-- **手机端换行判断永远不成立**：`includes('\\n')` 字面量改为真正的换行符 `includes('\n')`。
+- **手机端换行判断永远不成立**：`includes('\n')` 字面量改为真正的换行符 `includes('\n')`。
 - **裁剪句首标点后误删正文**：`synced_text` 改为记录「实际已上屏的文本」，而非手机原始文本。
 - **打字卡顿 / 心跳误判**：`type_text` / `send_backspaces` / 快捷键 / 触控指令全部下沉到线程池，不再阻塞 asyncio 事件循环；同步文本加锁，多手机并发不串台。
 - **单条坏消息直接断连**：JSON 解析与 `newText` 类型做了隔离与校验。

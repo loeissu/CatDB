@@ -17,6 +17,7 @@ import os
 import re
 import shlex
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -841,6 +842,37 @@ class TestV240Fixes(CatDBTestCase):
                 self.assertEqual(tt.call_args[0][0], '朋友')
         finally:
             srv.synced_text = old_synced
+
+    def test_autostart_launcher_pins_runtime_temp(self):
+        """v2.5.1：开启自启时生成安全 VBS 包装（TEMP/TMP 固定 + 隐藏窗口），不能退回裸 exe 启动。"""
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(srv.platform, 'system', return_value='Windows'), \
+             mock.patch.object(srv.sys, 'frozen', True, create=True), \
+             mock.patch.object(srv.sys, 'executable', r'C:\Apps\CatDB.exe'), \
+             mock.patch.object(srv, 'catdb_config_dir', return_value=td):
+            cmd = srv.autostart_command()
+            vbs = os.path.join(td, 'start-catdb.vbs')
+            self.assertEqual(cmd, 'wscript.exe "%s"' % vbs)
+            self.assertTrue(os.path.isfile(vbs))
+            self.assertTrue(os.path.isdir(os.path.join(td, 'runtime')))
+            with open(vbs, 'rb') as f:
+                raw = f.read()
+            self.assertTrue(raw.startswith(b'\xff\xfe'), 'VBS 应为 UTF-16 LE + BOM，兼容中文路径')
+            text = raw.decode('utf-16')
+            self.assertIn('env("TEMP") = "%s"' % os.path.join(td, 'runtime'), text)
+            self.assertIn('env("TMP") = "%s"' % os.path.join(td, 'runtime'), text)
+            self.assertIn('sh.Run """C:\\Apps\\CatDB.exe"" --minimized", 0, False', text)
+            self.assertNotIn('cmd.exe', text.lower())
+
+    def test_shortcut_flushes_pending_text_before_execution(self):
+        """v2.5.1：点击快捷键前先补齐尾沿文字，避免「先复制/全选、后上屏」的顺序竞态。"""
+        phone = read('www/index.html')
+        self.assertIn('if (!isClearAction && debounceTimer) flushTextNow();', phone)
+        snippet = phone[phone.index('function onHotkeyClick'):phone.index('function renderHotkeyList')]
+        self.assertLess(
+            snippet.index('if (!isClearAction && debounceTimer) flushTextNow();'),
+            snippet.index("ws.send(JSON.stringify({ type: 'shortcut'"))
+        self.assertIn("const isClearAction = item.type === 'action' && item.action === 'clear';", snippet)
 
 
 if __name__ == '__main__':

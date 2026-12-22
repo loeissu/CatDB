@@ -1607,6 +1607,10 @@
         // 点击快捷键：发送到电脑端执行
         function onHotkeyClick(item) {
             if (!ws || ws.readyState !== WebSocket.OPEN) { showToast('未连接到电脑，请先连接'); return; }
+            // 先把节流计时器里尚未发出的最后一段文字补齐，再发快捷键；
+            // 否则「先复制/全选、后补文字」会顺序颠倒（输入框 blur 的 flush 发生在快捷键之后）。
+            const isClearAction = item.type === 'action' && item.action === 'clear';
+            if (!isClearAction && debounceTimer) flushTextNow();
             // 回车动作：电脑端按回车确认输入，同时清空手机端文字
             if (item.type === 'action' && item.action === 'enter') {
                 performClearWithBlur(true);
