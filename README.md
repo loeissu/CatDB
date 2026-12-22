@@ -5,6 +5,12 @@
 > **v2.3.0 起只提供 Windows 桌面客户端 + 手机浏览器 / PWA，不再提供安卓原生 App。**
 > 手机无需安装任何应用：扫二维码或打开桌面端给出的链接即可使用。
 
+## 📦 下载安装
+
+- **最新版本**：<https://github.com/loeissu/CatDB/releases/latest>
+- **v2.5.0**：<https://github.com/loeissu/CatDB/releases/tag/v2.5.0>
+  - 直接下载 Windows 单文件：`CatDB_Windows_v2.5.0.exe`（由 GitHub Actions 在 `windows-latest` 自动跑测试并构建，见 `.github/workflows/build.yml`）。
+
 ---
 
 ## ✨ 功能
