@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import sys
 import tempfile
 import types
@@ -94,13 +95,26 @@ class CatDBTestCase(unittest.TestCase):
             '_live_start_ts': srv._live_start_ts,
             '_injected_input_until': srv._injected_input_until,
             '_unicode_fallback_warned': srv._unicode_fallback_warned,
+            'INPUT_HISTORY': list(srv.INPUT_HISTORY),
+            '_history_loaded': srv._history_loaded,
+            'INPUT_HISTORY_VERSION': srv.INPUT_HISTORY_VERSION,
         }
         self._saved_logs = list(srv.LOG_BUFFER)
+        self._history_tmp = tempfile.mkdtemp(prefix='catdb-history-test-')
+        self._history_patch = mock.patch.object(
+            srv, 'input_history_path',
+            side_effect=lambda: os.path.join(self._history_tmp, 'input_history.json'))
+        self._history_patch.start()
+        srv.INPUT_HISTORY = []
+        srv._history_loaded = False
+        srv.INPUT_HISTORY_VERSION = 0
         srv.AUTH_TOKEN = 'test-token-123'   # 固定测试连接码，不触碰真实 %APPDATA%
         srv.CONFIG['hotkey'] = None
         srv.CONFIG['port'] = 5000
 
     def tearDown(self):
+        self._history_patch.stop()
+        shutil.rmtree(self._history_tmp, ignore_errors=True)
         for k, v in self._saved.items():
             setattr(srv, k, dict(v) if k == 'CONFIG' else v)
         with srv.LOG_BUFFER_LOCK:
@@ -864,6 +878,24 @@ class TestV240Fixes(CatDBTestCase):
             self.assertIn('sh.Run """C:\\Apps\\CatDB.exe"" --minimized", 0, False', text)
             self.assertNotIn('cmd.exe', text.lower())
 
+    def test_autostart_launcher_refreshes_to_current_exe_on_upgrade(self):
+        """v2.5.2：升级换 exe 文件名后启动时刷新自启 VBS，不再指向旧版本；未开自启不生成。"""
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(srv.platform, 'system', return_value='Windows'), \
+             mock.patch.object(srv.sys, 'frozen', True, create=True), \
+             mock.patch.object(srv.sys, 'executable', r'C:\Apps\CatDB_Windows_v2.5.2.exe'), \
+             mock.patch.object(srv, 'catdb_config_dir', return_value=td), \
+             mock.patch.dict(srv.CONFIG, {'auto_start': False}):
+            self.assertIsNone(srv.refresh_autostart_launcher_if_enabled())
+            self.assertFalse(os.path.exists(os.path.join(td, 'start-catdb.vbs')))
+            srv.CONFIG['auto_start'] = True
+            vbs = srv.refresh_autostart_launcher_if_enabled()
+            self.assertEqual(vbs, os.path.join(td, 'start-catdb.vbs'))
+            with open(vbs, 'rb') as f:
+                text = f.read().decode('utf-16')
+            self.assertIn(r'C:\Apps\CatDB_Windows_v2.5.2.exe', text)
+            self.assertNotIn('v2.5.1', text)
+
     def test_shortcut_flushes_pending_text_before_execution(self):
         """v2.5.1：点击快捷键前先补齐尾沿文字，避免「先复制/全选、后上屏」的顺序竞态。"""
         phone = read('www/index.html')
@@ -873,6 +905,115 @@ class TestV240Fixes(CatDBTestCase):
             snippet.index('if (!isClearAction && debounceTimer) flushTextNow();'),
             snippet.index("ws.send(JSON.stringify({ type: 'shortcut'"))
         self.assertIn("const isClearAction = item.type === 'action' && item.action === 'clear';", snippet)
+
+
+class TestInputHistory(CatDBTestCase):
+    """v2.5.2：输入历史（清空后仍可找回，持久化并与手机端同步）。"""
+
+    def test_clear_records_history_and_persists(self):
+        srv.update_live_typing('第一句话')
+        srv.clear_synced_text_state()
+        hist = srv.get_input_history()
+        self.assertEqual(len(hist), 1)
+        self.assertEqual(hist[0]['text'], '第一句话')
+        self.assertTrue(hist[0]['id'])
+        # 日志仍保留原有「输入完成」记录，行为兼容
+        logs = srv.get_logs_payload()['logs']
+        self.assertTrue(any('输入完成' in x['msg'] and '第一句话' in x['msg'] for x in logs))
+        # 已持久化到配置目录
+        path = srv.input_history_path()
+        self.assertTrue(os.path.isfile(path))
+        with open(path, encoding='utf-8') as f:
+            saved = json.load(f)
+        self.assertEqual(saved['items'][0]['text'], '第一句话')
+        # 模拟重启：清空内存后从文件恢复
+        srv.INPUT_HISTORY = []
+        srv._history_loaded = False
+        self.assertEqual(srv.get_input_history()[0]['text'], '第一句话')
+
+    def test_second_clear_and_blank_text_do_not_duplicate(self):
+        srv.clear_live_typing()
+        srv.update_live_typing('   ')
+        srv.clear_live_typing()
+        self.assertEqual(srv.get_input_history(), [])
+        srv.update_live_typing('只记一次')
+        srv.clear_synced_text_state()
+        srv.clear_synced_text_state()
+        self.assertEqual([x['text'] for x in srv.get_input_history()], ['只记一次'])
+
+    def test_history_is_bounded_clearable_and_corrupt_file_recovers(self):
+        for i in range(srv.MAX_INPUT_HISTORY + 5):
+            srv.record_input_history('第%d条' % i, start_ts=1000 + i, end_ts=1001 + i)
+        hist = srv.get_input_history()
+        self.assertEqual(len(hist), srv.MAX_INPUT_HISTORY)
+        self.assertEqual(hist[0]['text'], '第104条')
+        self.assertEqual(hist[-1]['text'], '第5条')
+        self.assertEqual(hist[0]['duration'], 1)
+        srv.clear_input_history()
+        self.assertEqual(srv.get_input_history(), [])
+        with open(srv.input_history_path(), encoding='utf-8') as f:
+            self.assertEqual(json.load(f)['items'], [])
+        # 损坏文件不能让页面/WS 崩溃
+        with open(srv.input_history_path(), 'w', encoding='utf-8') as f:
+            f.write('{broken json')
+        srv.INPUT_HISTORY = []
+        srv._history_loaded = False
+        self.assertEqual(srv.get_input_history(), [])
+
+    def test_phone_history_upsert_dedupes_with_server_and_keeps_distinct_phone_entries(self):
+        # 手机清空时先本地记录并上报，随后服务端自动归档同一会话 -> 只留手机那条
+        saved, added = srv.upsert_input_history({
+            'id': 'm-1', 'text': '手机本地记录', 'startTs': 1000, 'endTs': 1002, 'duration': 2,
+        })
+        self.assertTrue(added)
+        self.assertEqual(saved['source'], 'phone')
+        dup = srv.record_input_history('手机本地记录', start_ts=1000, end_ts=1003)
+        self.assertEqual(dup['id'], 'm-1')
+        hist = srv.get_input_history()
+        self.assertEqual(len(hist), 1)
+        self.assertEqual(hist[0]['id'], 'm-1')
+        self.assertEqual(hist[0]['source'], 'phone')
+        # 断线重连后同 id 重传不重复
+        saved2, added2 = srv.upsert_input_history({
+            'id': 'm-1', 'text': '手机本地记录', 'startTs': 1000, 'endTs': 1002, 'duration': 2,
+        })
+        self.assertFalse(added2)
+        self.assertEqual(saved2['id'], 'm-1')
+        self.assertEqual(len(srv.get_input_history()), 1)
+        # 用户确实在手机端两次输入了相同文案（不同 id）-> 两次都保留
+        _saved3, added3 = srv.upsert_input_history({
+            'id': 'm-2', 'text': '手机本地记录', 'startTs': 1010, 'endTs': 1012, 'duration': 2,
+        })
+        self.assertTrue(added3)
+        self.assertEqual(len(srv.get_input_history()), 2)
+        # 电脑端先自动归档，手机稍后补传同一会话 -> 复用既有记录，不重复
+        srv.record_input_history('电脑先记录', start_ts=2000, end_ts=2001)
+        before = len(srv.get_input_history())
+        saved4, added4 = srv.upsert_input_history({
+            'id': 'm-3', 'text': '电脑先记录', 'startTs': 2000, 'endTs': 2001, 'duration': 1,
+        })
+        self.assertFalse(added4)
+        self.assertEqual(saved4['source'], 'server')
+        self.assertEqual(len(srv.get_input_history()), before)
+
+    def test_ws_history_protocol_and_mobile_controls_present(self):
+        server_src = read('server.py')
+        self.assertIn("dtype == 'history_list'", server_src)
+        self.assertIn("dtype == 'history_clear'", server_src)
+        self.assertIn("dtype == 'history_add'", server_src)
+        self.assertIn("'type': 'history_update'", server_src)
+        self.assertIn("'type': 'history_ack'", server_src)
+        phone = read('www/index.html')
+        for token in ('id="historyBtn"', 'id="historyModal"', 'id="historyList"',
+                      'id="historyClearBtn"', "type: 'history_list'", 'history_update',
+                      "type: 'history_clear'", "type: 'history_add'", 'history_ack',
+                      '填回输入框', 'textEl.textContent = item.text',
+                      "id=\"historyBadge\"", 'inputHistoryPending', 'recordMobileHistory(clearingText)',
+                      'flushPendingHistory', 'pendingHistory', 'source: \'phone\''):
+            self.assertTrue(token in phone, '手机端缺少输入历史相关实现: %s' % token)
+        # 清空动作必须先本地记录再发 reset，且本地记录不依赖 WS 连接
+        self.assertIn("if (clearingText && clearingText.trim()) recordMobileHistory(clearingText);", phone)
+        self.assertNotIn('historyList.innerHTML = item.text', phone)
 
 
 if __name__ == '__main__':

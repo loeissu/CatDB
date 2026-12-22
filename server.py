@@ -70,7 +70,7 @@ try:
 except ImportError:
     webview = None
 
-__version__ = "2.5.1"
+__version__ = "2.5.2"
 
 # 兼容 Windows 打包后控制台默认 GBK 编码，避免输出 emoji 时 UnicodeEncodeError
 try:
@@ -129,6 +129,14 @@ live_typing_text = ""
 live_typing_ts = 0.0
 _live_entry = None       # 当前输入会话对应的运行日志条目（LOG_BUFFER 内的 dict 引用）
 _live_start_ts = 0.0     # 当前输入会话开始时间
+# 输入历史：每次「一次输入」结束（手机清空、回车、自动清空、电脑清屏/介入）时归档一条。
+# 独立于运行日志环，持久化到配置目录 input_history.json；手机端「历史」按钮与所有已连接客户端同步。
+INPUT_HISTORY = []
+INPUT_HISTORY_LOCK = threading.RLock()
+INPUT_HISTORY_VERSION = 0
+_history_loaded = False
+MAX_INPUT_HISTORY = 100
+MAX_INPUT_HISTORY_ENTRY = 20000
 main_loop = None
 typing_in_progress = False
 rebase_triggered = False  # 标记是否已触发增量模式，避免重复触发
@@ -1067,6 +1075,29 @@ async def handle_websocket(req):
             elif dtype == 'reset':
                 clear_synced_text_state()
                 logger.info('🔄 重置')
+            elif dtype == 'history_list':
+                try:
+                    await ws.send_json({'type': 'history_list', 'items': get_input_history()})
+                except Exception:
+                    pass
+            elif dtype == 'history_add':
+                raw_item = data.get('item')
+                saved, _added = upsert_input_history(raw_item)
+                client_id = ''
+                if isinstance(raw_item, dict):
+                    client_id = str(raw_item.get('id') or '').strip()[:80]
+                try:
+                    await ws.send_json({'type': 'history_ack', 'clientId': client_id,
+                                        'id': (saved or {}).get('id', '')})
+                    await ws.send_json({'type': 'history_list', 'items': get_input_history()})
+                except Exception:
+                    pass
+            elif dtype == 'history_clear':
+                clear_input_history()
+                try:
+                    await ws.send_json({'type': 'history_list', 'items': get_input_history()})
+                except Exception:
+                    pass
             elif dtype == 'shortcut':
                 ok = await loop.run_in_executor(None, execute_shortcut, data.get('sc') or {})
                 try:
@@ -1110,6 +1141,28 @@ async def broadcast_rebase():
         try: await ws.send_json({'type': 'rebase'})
         except: pass
 
+
+async def broadcast_history_update():
+    """把最新输入历史推给所有已连接手机，保证多设备/电脑清空后的记录一致。"""
+    payload = {'type': 'history_update', 'items': get_input_history()}
+    for ws in get_clients_snapshot()[0]:
+        try:
+            await ws.send_json(payload)
+        except Exception:
+            pass
+
+
+def _schedule_history_broadcast():
+    if not get_clients_snapshot()[0]:
+        return
+    if main_loop is None:
+        return
+    try:
+        if main_loop.is_running():
+            asyncio.run_coroutine_threadsafe(broadcast_history_update(), main_loop)
+    except Exception:
+        pass
+
 def update_live_typing(txt):
     """手机端输入实时预览 + 写入运行日志：
     - 新会话开始时在日志中落一条「正在输入」（记录开始时间）
@@ -1137,9 +1190,11 @@ def update_live_typing(txt):
 
 
 def clear_live_typing():
-    """结束当前输入会话：把日志中的「正在输入」固化为含起止时间与内容的完成记录"""
+    """结束当前输入会话：把日志中的「正在输入」固化为完成记录，并归档到输入历史。"""
     global live_typing_text, live_typing_ts, _live_entry, _live_start_ts, LOG_VERSION
     entry = _live_entry
+    txt = live_typing_text
+    start_ts = _live_start_ts or (entry.get('_start_ts') if entry else 0)
     if entry is not None:
         start = time.strftime('%H:%M:%S', time.localtime(entry.get('_start_ts') or time.time()))
         end = time.strftime('%H:%M:%S')
@@ -1147,7 +1202,6 @@ def clear_live_typing():
         s = entry.get('_start_ts')
         if s:
             dur = f'（{max(0, int(time.time() - s))}s）'
-        txt = live_typing_text
         with LOG_BUFFER_LOCK:
             if entry in LOG_BUFFER:  # 若已被 400 条环形缓冲挤出则跳过
                 if txt:
@@ -1157,6 +1211,11 @@ def clear_live_typing():
                 entry.pop('_live', None)
                 entry.pop('_start_ts', None)
                 LOG_VERSION += 1
+    if entry is not None and txt and txt.strip():
+        try:
+            record_input_history(txt, start_ts=start_ts or None)
+        except Exception as e:
+            logger.warning('记录输入历史失败: %s', e)
     _live_entry = None
     _live_start_ts = 0.0
     live_typing_text = ''
@@ -1600,6 +1659,219 @@ def update_catdb_config(**updates):
         save_catdb_config(cfg)
         return cfg
 
+
+# ============== 输入历史（手机「历史」按钮 / 清空后可找回） ==============
+def input_history_path():
+    return os.path.join(catdb_config_dir(), 'input_history.json')
+
+
+def _normalize_history_item(raw):
+    """把磁盘/前端来的历史项规整为安全结构；文本原样保留，仅过滤空白项。"""
+    if not isinstance(raw, dict):
+        return None
+    text = raw.get('text')
+    if not isinstance(text, str):
+        text = str(text or '')
+    if not text.strip():
+        return None
+    if len(text) > MAX_INPUT_HISTORY_ENTRY:
+        text = text[:MAX_INPUT_HISTORY_ENTRY]
+    try:
+        start_ts = float(raw.get('startTs') or 0)
+    except (TypeError, ValueError):
+        start_ts = 0.0
+    try:
+        end_ts = float(raw.get('endTs') or start_ts or 0)
+    except (TypeError, ValueError):
+        end_ts = start_ts
+    if start_ts > end_ts:
+        start_ts = end_ts
+    try:
+        duration = max(0, int(raw.get('duration') or 0))
+    except (TypeError, ValueError):
+        duration = 0
+    item_id = str(raw.get('id') or '').strip()
+    if not item_id or len(item_id) > 80:
+        item_id = secrets.token_hex(8)
+    source = 'phone' if raw.get('source') == 'phone' else 'server'
+    return {'id': item_id, 'text': text, 'startTs': round(start_ts, 3),
+            'endTs': round(end_ts, 3), 'duration': duration, 'source': source}
+
+
+HISTORY_PHONE_DEDUPE_SECONDS = 120
+
+
+def _history_sort_and_trim_locked():
+    INPUT_HISTORY.sort(key=lambda x: float(x.get('endTs') or 0))
+    if len(INPUT_HISTORY) > MAX_INPUT_HISTORY:
+        del INPUT_HISTORY[:-MAX_INPUT_HISTORY]
+
+
+def _load_input_history_locked():
+    """首次访问时从配置目录加载历史；文件损坏/缺失时安全回退为空列表。"""
+    global _history_loaded
+    if _history_loaded:
+        return
+    _history_loaded = True
+    path = input_history_path()
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except Exception as e:
+        logger.warning('读取输入历史失败，已忽略损坏文件: %s', e)
+        return
+    raw_items = data.get('items') if isinstance(data, dict) else data
+    if not isinstance(raw_items, list):
+        return
+    cleaned = []
+    for raw in raw_items:
+        item = _normalize_history_item(raw)
+        if item:
+            cleaned.append(item)
+    cleaned.sort(key=lambda x: float(x.get('endTs') or 0))
+    if len(cleaned) > MAX_INPUT_HISTORY:
+        cleaned = cleaned[-MAX_INPUT_HISTORY:]
+    INPUT_HISTORY[:] = cleaned
+
+
+def _save_input_history_locked():
+    """原子写入历史文件，避免异常退出留下半截 JSON。"""
+    path = input_history_path()
+    tmp_path = path + '.tmp'
+    try:
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump({'version': 1, 'items': INPUT_HISTORY}, f, ensure_ascii=False, indent=2)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        return True
+    except Exception as e:
+        logger.warning('保存输入历史失败: %s', e)
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        return False
+
+
+def get_input_history():
+    """返回最新在前的历史副本（最多 MAX_INPUT_HISTORY 条）。"""
+    with INPUT_HISTORY_LOCK:
+        _load_input_history_locked()
+        return [dict(x) for x in reversed(INPUT_HISTORY)]
+
+
+def record_input_history(text, start_ts=None, end_ts=None):
+    """归档一次已结束的输入会话；文本为空白时忽略。返回记录或 None。
+
+    手机端清空时会在本地先独立记录并通过 history_add 上报（source='phone'）。
+    服务端 clear_live_typing 随后自动归档同一会话时，若已有同文案、时间相近的
+    手机记录则跳过，避免同一会话出现两条；手机端离线/未送达的记录仍会由
+    history_add 补传，服务端不会覆盖或丢弃。
+    """
+    global INPUT_HISTORY_VERSION
+    now = time.time()
+    end = float(end_ts) if end_ts is not None else now
+    start = float(start_ts) if start_ts is not None else end
+    if start > end:
+        start = end
+    item = _normalize_history_item({
+        'text': text,
+        'startTs': start,
+        'endTs': end,
+        'duration': max(0, int(round(end - start))),
+        'source': 'server',
+    })
+    if not item:
+        return None
+    with INPUT_HISTORY_LOCK:
+        _load_input_history_locked()
+        for existing in INPUT_HISTORY:
+            if existing.get('source') == 'phone' and existing.get('text') == item['text'] \
+                    and abs(float(existing.get('endTs') or 0) - item['endTs']) <= HISTORY_PHONE_DEDUPE_SECONDS:
+                return dict(existing)
+        INPUT_HISTORY.append(item)
+        _history_sort_and_trim_locked()
+        _save_input_history_locked()
+        INPUT_HISTORY_VERSION += 1
+    _schedule_history_broadcast()
+    return dict(item)
+
+
+def upsert_input_history(raw):
+    """合并手机端上报的历史项（source='phone'）。返回 (记录, 是否新增)。
+
+    手机端在清空动作发生时先本地落盘再上报，即使当时网络断开或文字尚未同步到
+    电脑，记录也不会丢；重新连上后补传，同 id 只保留一条。若服务端已自动归档了
+    同一会话（source='server' 且文案相同、时间相近），则复用已有记录，避免重复。
+    """
+    global INPUT_HISTORY_VERSION
+    if not isinstance(raw, dict):
+        return None, False
+    candidate = dict(raw)
+    candidate['source'] = 'phone'
+    now = time.time()
+    try:
+        end_ts = float(candidate.get('endTs') or 0)
+    except (TypeError, ValueError):
+        end_ts = 0.0
+    if end_ts <= 0:
+        end_ts = now
+        candidate['endTs'] = end_ts
+    try:
+        start_ts = float(candidate.get('startTs') or 0)
+    except (TypeError, ValueError):
+        start_ts = 0.0
+    if start_ts <= 0 or start_ts > end_ts:
+        candidate['startTs'] = end_ts
+    if 'duration' not in candidate or candidate.get('duration') is None:
+        try:
+            candidate['duration'] = max(0, int(round(end_ts - float(candidate.get('startTs') or end_ts))))
+        except (TypeError, ValueError):
+            candidate['duration'] = 0
+    item = _normalize_history_item(candidate)
+    if not item:
+        return None, False
+    added = False
+    saved_item = None
+    with INPUT_HISTORY_LOCK:
+        _load_input_history_locked()
+        for existing in INPUT_HISTORY:
+            if existing.get('id') == item['id']:
+                return dict(existing), False
+        for existing in INPUT_HISTORY:
+            if existing.get('source') != 'phone' and existing.get('text') == item['text'] \
+                    and abs(float(existing.get('endTs') or 0) - item['endTs']) <= HISTORY_PHONE_DEDUPE_SECONDS:
+                return dict(existing), False
+        INPUT_HISTORY.append(item)
+        _history_sort_and_trim_locked()
+        _save_input_history_locked()
+        INPUT_HISTORY_VERSION += 1
+        added = True
+        saved_item = dict(item)
+    _schedule_history_broadcast()
+    return saved_item, added
+
+
+def clear_input_history():
+    """清空全部输入历史（手机端二次确认后调用），并同步所有客户端。"""
+    global INPUT_HISTORY_VERSION
+    with INPUT_HISTORY_LOCK:
+        _load_input_history_locked()
+        INPUT_HISTORY.clear()
+        _save_input_history_locked()
+        INPUT_HISTORY_VERSION += 1
+    _schedule_history_broadcast()
+
+
 def registry_set_autostart(enable):
     """Windows 开机自启（HKCU Run）。非 Windows 直接忽略"""
     if platform.system() != 'Windows':
@@ -1666,6 +1938,20 @@ def ensure_autostart_launcher():
         raise
     logger.info('开机自启启动脚本: %s', vbs_path)
     return vbs_path
+
+
+def refresh_autostart_launcher_if_enabled():
+    """v2.5.2：升级后 EXE 文件名/路径变化时，启动时自动刷新自启 VBS 指向当前 EXE。
+    避免桌面保留多版本 exe 时开机自启仍拉起旧版本。仅 Windows 打包版且已开启自启生效。"""
+    if platform.system() != 'Windows' or not getattr(sys, 'frozen', False):
+        return None
+    if not CONFIG.get('auto_start'):
+        return None
+    try:
+        return ensure_autostart_launcher()
+    except Exception as e:
+        logger.warning('刷新开机自启启动脚本失败: %s', e)
+        return None
 
 
 def autostart_command():
@@ -1888,6 +2174,7 @@ def _start_service_inner():
             logger.warning('Zeroconf 注册失败（不影响使用）: %s: %s', type(e).__name__, e)
 
         setup_hotkey()
+        refresh_autostart_launcher_if_enabled()
 
         ip = get_local_ip()
         logger.info('=' * 50)

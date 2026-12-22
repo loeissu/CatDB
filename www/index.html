@@ -640,6 +640,91 @@
     }
 
     /* ============================================================
+       输入历史（底部固定入口 + Bottom Sheet）
+       ============================================================ */
+    .history-btn {
+        flex: 0 0 auto; height: 48px; padding: 0 12px;
+        border: none; border-radius: var(--md-shape-full);
+        background: var(--md-tertiary-container); color: var(--md-on-tertiary-container);
+        font-size: 14px; line-height: 20px; font-weight: 500;
+        display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;
+        position: relative; overflow: hidden; box-shadow: 0 1px 2px rgba(0, 0, 0, .10);
+        transition: background-color var(--md-dur-short3) var(--md-ease);
+    }
+    .history-btn::after {
+        content: ""; position: absolute; inset: 0; background: currentColor;
+        opacity: 0; pointer-events: none; transition: opacity var(--md-dur-short3) var(--md-ease);
+    }
+    .history-btn:active::after { opacity: .12; }
+    .history-btn svg { width: 18px; height: 18px; flex-shrink: 0; }
+    .history-badge {
+        min-width: 18px; height: 18px; padding: 0 5px; border-radius: var(--md-shape-full);
+        background: var(--md-tertiary); color: var(--md-on-tertiary);
+        font-size: 11px; line-height: 18px; font-weight: 600; text-align: center;
+        font-variant-numeric: tabular-nums;
+    }
+    .history-badge[hidden] { display: none; }
+    .history-head {
+        display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+        margin-bottom: 12px;
+    }
+    .history-head h3 { margin-bottom: 4px; }
+    .history-sub { font-size: 13px; line-height: 18px; color: var(--md-on-surface-variant); }
+    .history-clear-btn {
+        flex: 0 0 auto; min-height: 44px; padding: 0 14px;
+        border: 1px solid var(--md-outline); border-radius: var(--md-shape-full);
+        background: transparent; color: var(--md-error);
+        font-size: 13px; line-height: 18px; font-weight: 500; font-family: inherit;
+        position: relative; overflow: hidden;
+    }
+    .history-clear-btn.confirming {
+        background: var(--md-error-container); color: var(--md-on-error-container);
+        border-color: transparent;
+    }
+    .history-list { display: flex; flex-direction: column; gap: 10px; padding-bottom: 4px; }
+    .history-empty {
+        padding: 28px 8px 32px; text-align: center;
+        color: var(--md-on-surface-variant); font-size: 14px; line-height: 22px;
+    }
+    .history-empty svg { width: 36px; height: 36px; margin: 0 auto 10px; opacity: .65; }
+    .history-item {
+        border: 1px solid var(--md-outline-variant); border-radius: var(--md-shape-md);
+        background: var(--md-surface-container-high); padding: 12px 12px 10px;
+    }
+    .history-item.current {
+        border-style: dashed; background: var(--md-surface-container);
+    }
+    .history-meta {
+        display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+        margin-bottom: 6px; font-size: 12px; line-height: 16px;
+        color: var(--md-on-surface-variant); font-variant-numeric: tabular-nums;
+    }
+    .history-meta .history-tag { color: var(--md-primary); font-weight: 500; }
+    .history-meta .history-dot { opacity: .45; }
+    .history-text {
+        white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
+        font-size: 15px; line-height: 24px; color: var(--md-on-surface);
+        user-select: text; -webkit-user-select: text; margin-bottom: 10px;
+    }
+    .history-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+    .history-act {
+        min-height: 40px; padding: 0 14px;
+        border: 1px solid var(--md-outline-variant); border-radius: var(--md-shape-full);
+        background: transparent; color: var(--md-on-surface);
+        font-size: 13px; line-height: 18px; font-weight: 500; font-family: inherit;
+        display: inline-flex; align-items: center; gap: 6px;
+        position: relative; overflow: hidden;
+    }
+    .history-act.primary {
+        background: var(--md-secondary-container); color: var(--md-on-secondary-container);
+        border-color: transparent;
+    }
+    .history-act svg { width: 16px; height: 16px; flex-shrink: 0; }
+    @media (max-width: 359px) {
+        .history-btn { padding: 0 10px; font-size: 13px; gap: 5px; }
+    }
+
+    /* ============================================================
        Modal bottom sheets（top radius 28dp, max-width 640dp）
        ============================================================ */
     .modal-overlay {
@@ -976,6 +1061,11 @@
 
     <!-- 底部自定义快捷键栏（Assist chips） -->
     <div class="hotkey-bar">
+        <button class="history-btn" id="historyBtn" type="button" title="查看输入历史" aria-label="输入历史记录">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 12a8.8 8.8 0 1 0 2.7-6.4"/><path d="M3 4.2v5h5"/><path d="M12 7.5v5l3.2 1.9"/></svg>
+            <span>历史</span>
+            <span class="history-badge" id="historyBadge" hidden>0</span>
+        </button>
         <div class="hotkey-scroll" id="hotkeyScroll"></div>
         <button class="hotkey-add" id="hotkeyAddBtn" title="添加快捷键" aria-label="添加快捷键">＋</button>
     </div>
@@ -1046,6 +1136,7 @@
             <ul style="line-height: 1.7;">
                 <li style="margin-bottom:8px"><b>基本用法：</b>在上方输入框里语音或打字，文字会实时同步到电脑光标处。</li>
                 <li style="margin-bottom:8px"><b>如何清空：</b>手机点「清空」、按换行键，或电脑按清屏热键（默认 <span class="key-cap">F9</span>）均可。</li>
+                <li style="margin-bottom:8px"><b>输入历史：</b>底部点「历史」可查看之前每次输入的内容；清空后仍会保留，可点「填回输入框」继续编辑或复制。</li>
                 <li style="margin-bottom:8px"><b>电脑介入（智能续写）：</b><br>当你操作电脑（打字/点击）后，手机会自动“翻篇”，下次输入将作为新段落发送，<b>不会</b>修改你刚才在电脑上编辑的内容。</li>
                 <li><b>设置小贴士：</b><br>
                     • <b>同步间隔</b>：默认 120ms。语音/连续输入会边识别边同步，停顿后最多再等这么久；拼音候选期间不会把未确认字母发出去。<br>
@@ -1053,6 +1144,21 @@
                 </li>
             </ul>
             <button class="modal-btn tonal" style="margin-top:16px;" onclick="closeModal('helpModal')">明白啦</button>
+        </div>
+    </div>
+
+    <!-- 输入历史 Bottom Sheet -->
+    <div class="modal-overlay" id="historyModal">
+        <div class="modal history-sheet" role="dialog" aria-modal="true" aria-labelledby="historyTitle">
+            <div class="sheet-grab" aria-hidden="true"></div>
+            <div class="history-head">
+                <div>
+                    <h3 id="historyTitle">输入历史</h3>
+                    <div class="history-sub" id="historySub">清空、发送或电脑清屏后自动保存，最多保留 100 条</div>
+                </div>
+                <button class="history-clear-btn" id="historyClearBtn" type="button">清空</button>
+            </div>
+            <div class="history-list" id="historyList" aria-live="polite"></div>
         </div>
     </div>
 
@@ -1350,6 +1456,9 @@
                 retryN = 0;
                 status.textContent = '已连接'; status.className = 'status-badge connected';
                 try { ws.send(JSON.stringify({ type: 'config', detectKeyboard: detectKeyboardInput.checked })); } catch (e) {}
+                try { ws.send(JSON.stringify({ type: 'history_list' })); } catch (e) {}
+                pendingSentIds.clear();
+                flushPendingHistory();
                 hbStart();
                 // 重连后补发断线期间尚未同步的输入，避免“断线时打的字丢失”
                 if (input.value) {
@@ -1359,6 +1468,7 @@
             };
             ws.onclose = (e) => {
                 hbStop();
+                pendingSentIds.clear();
                 if (e && e.code === 4401) {
                     // 连接码无效：无限重连没有意义，直接引导用户扫码/粘贴完整地址
                     status.textContent = '连接码无效';
@@ -1377,6 +1487,8 @@
                 if (data.type === 'pong') lastPong = Date.now();
                 else if(data.type === 'clear') performClear(false);
                 else if(data.type === 'clear_with_blur') performClearWithBlur(false);
+                else if(data.type === 'history_list' || data.type === 'history_update') setServerHistoryItems(data.items);
+                else if(data.type === 'history_ack') handleHistoryAck(data);
                 else if(data.type === 'image_result') {
                     if (window.__flashImg) window.__flashImg(data.ok ? '已粘贴到电脑光标处 ✓' : ('图片粘贴失败：' + (data.info || '未知错误')), data.ok ? 'ok' : 'err');
                 }
@@ -1387,13 +1499,18 @@
             };
         }
 
+        // 本次输入会话的起始时间（秒），用于历史用时；清空时归零
+        let inputSessionStart = 0;
         // flush=true：用户主动清空（按钮/自动清空/回车发送），先把还没发出的最新文字补齐再重置；
         // flush=false：电脑端发来的清空/清屏，丢弃手机待发内容且不回传，避免把旧文字又打回电脑。
+        // 两种情况都先把手机上的当前文本在本地独立记入历史，避免“还没到电脑就被清空”导致丢失。
         function performClear(flush) {
             if (flush === undefined) flush = true;
             if(debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+            const clearingText = input.value;
+            if (clearingText && clearingText.trim()) recordMobileHistory(clearingText);
             if(flush) sendTextDiff();
-            input.value = ''; ignoreLength = 0; lastSentText = ''; lastSyncAt = -1e9;
+            input.value = ''; ignoreLength = 0; lastSentText = ''; lastSyncAt = -1e9; inputSessionStart = 0;
             if(ws && ws.readyState===1) { try { ws.send(JSON.stringify({ type: 'reset' })); } catch (e) {} }
             if(autoClearTimer) { clearInterval(autoClearTimer); autoClearTimer = null; }
             timer.textContent = '';
@@ -1430,6 +1547,11 @@
             catAnim.classList.add('typing');
             if (typingIdleTimer) clearTimeout(typingIdleTimer);
             typingIdleTimer = setTimeout(stopTypingAnim, 900);
+            if (input.value && input.value.trim()) {
+                if (!inputSessionStart) inputSessionStart = Date.now() / 1000;
+            } else if (!input.value) {
+                inputSessionStart = 0;
+            }
             // 输入法换行：视为发送，同步到电脑回车后立即清空手机输入框
             if (input.value.includes('\n')) {
                 stopTypingAnim();
@@ -1497,6 +1619,360 @@
 
         // 注意：不拦截 Enter 按键，让输入法换行/回车正常插入换行符，
         // 由后端 diff 同步为电脑回车键（手机软键盘换行在部分平台会触发 keydown Enter）
+
+        // ============ 输入历史模块（手机本地独立记录 + 与电脑同步） ============
+        // 设计要点：手机清空时先在本机记录（localStorage 待同步队列），
+        // 即使此刻网络断开/文字还没到达电脑，手机端历史里也找得到；
+        // 连上电脑后通过 history_add 补传，服务端按 id 去重并与 PC 端历史合并广播。
+        const historyBtn = document.getElementById('historyBtn');
+        const historyBadge = document.getElementById('historyBadge');
+        const historyListEl = document.getElementById('historyList');
+        const historyClearBtn = document.getElementById('historyClearBtn');
+        const HISTORY_CACHE_KEY = 'inputHistoryCache';
+        const PENDING_HISTORY_KEY = 'inputHistoryPending';
+        const HISTORY_PHONE_DEDUPE_SECONDS = 120;
+        let serverHistoryItems = [];
+        let pendingHistory = [];
+        let pendingSentIds = new Set();
+        let historyClearArmed = false, historyClearTimer = null;
+
+        function isValidHistoryItem(x) {
+            return !!(x && typeof x === 'object' && typeof x.text === 'string' && x.text.trim());
+        }
+        function loadHistoryCache() {
+            try {
+                const raw = localStorage.getItem(HISTORY_CACHE_KEY);
+                const arr = raw ? JSON.parse(raw) : [];
+                return Array.isArray(arr) ? arr.filter(isValidHistoryItem) : [];
+            } catch (e) { return []; }
+        }
+        function saveHistoryCache(items) {
+            try { localStorage.setItem(HISTORY_CACHE_KEY, JSON.stringify(items)); } catch (e) {}
+        }
+        function normalizePendingItems(arr) {
+            if (!Array.isArray(arr)) return [];
+            const out = [], seen = new Set();
+            arr.forEach(x => {
+                if (!isValidHistoryItem(x)) return;
+                const id = (typeof x.id === 'string' && x.id.trim()) ? x.id.trim().slice(0, 80) : '';
+                if (!id || seen.has(id)) return;
+                seen.add(id);
+                out.push({
+                    id,
+                    text: x.text,
+                    startTs: Number(x.startTs) || 0,
+                    endTs: Number(x.endTs) || 0,
+                    duration: Math.max(0, parseInt(x.duration, 10) || 0),
+                    source: 'phone',
+                });
+            });
+            out.sort((a, b) => (Number(b.endTs) || 0) - (Number(a.endTs) || 0));
+            return out.slice(0, 100);
+        }
+        function loadPendingHistory() {
+            try {
+                const raw = localStorage.getItem(PENDING_HISTORY_KEY);
+                return normalizePendingItems(raw ? JSON.parse(raw) : []);
+            } catch (e) { return []; }
+        }
+        function savePendingHistory() {
+            try { localStorage.setItem(PENDING_HISTORY_KEY, JSON.stringify(pendingHistory)); } catch (e) {}
+        }
+        // 手机端与服务端自动归档的同一会话判定：同 id，或服务端自动记录与手机记录文案相同且时间接近。
+        // 两条手机端主动记录即便文案相同、时间接近也保留（用户确实输入了两次）。
+        function historyLooksSameAsServer(p, s) {
+            if (!p || !s) return false;
+            if (p.id && s.id && p.id === s.id) return true;
+            if (s.source !== 'phone' && p.text === s.text) {
+                const dt = Math.abs((Number(p.endTs) || 0) - (Number(s.endTs) || 0));
+                if (dt <= HISTORY_PHONE_DEDUPE_SECONDS) return true;
+            }
+            return false;
+        }
+        function mergedHistoryItems() {
+            const out = [];
+            serverHistoryItems.forEach(s => { if (isValidHistoryItem(s)) out.push(s); });
+            pendingHistory.forEach(p => {
+                if (out.some(s => historyLooksSameAsServer(p, s))) return;
+                out.push(p);
+            });
+            out.sort((a, b) => (Number(b.endTs) || 0) - (Number(a.endTs) || 0));
+            return out.slice(0, 100);
+        }
+        function reconcilePendingWithServer(items) {
+            if (!pendingHistory.length) return;
+            const before = pendingHistory.length;
+            pendingHistory = pendingHistory.filter(p => !items.some(s => historyLooksSameAsServer(p, s)));
+            if (pendingHistory.length !== before) savePendingHistory();
+        }
+        function removePendingHistoryIds(ids) {
+            if (!pendingHistory.length) return;
+            const idSet = new Set((ids || []).filter(Boolean));
+            if (!idSet.size) return;
+            const before = pendingHistory.length;
+            pendingHistory = pendingHistory.filter(p => !idSet.has(p.id));
+            idSet.forEach(id => pendingSentIds.delete(id));
+            if (pendingHistory.length !== before) savePendingHistory();
+        }
+        function flushPendingHistory() {
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            pendingHistory.forEach(item => {
+                if (!item.id || pendingSentIds.has(item.id)) return;
+                try {
+                    ws.send(JSON.stringify({
+                        type: 'history_add',
+                        item: {
+                            id: item.id, text: item.text,
+                            startTs: item.startTs, endTs: item.endTs,
+                            duration: item.duration, source: 'phone',
+                        },
+                    }));
+                    pendingSentIds.add(item.id);
+                } catch (e) {}
+            });
+        }
+        function handleHistoryAck(data) {
+            const ids = [];
+            if (data && data.clientId) ids.push(String(data.clientId));
+            if (data && data.id) ids.push(String(data.id));
+            if (!ids.length) return;
+            removePendingHistoryIds(ids);
+            updateHistoryBadge();
+            const modalEl = document.getElementById('historyModal');
+            if (modalEl && modalEl.style.display === 'flex') renderHistory();
+        }
+        // 手机清空/电脑清屏时先把当前文字独立记在本机；不论是否联网、是否已同步到电脑都不会丢。
+        function recordMobileHistory(text) {
+            if (!text || !text.trim()) return null;
+            const nowSec = Date.now() / 1000;
+            const startRaw = (inputSessionStart > 0 && inputSessionStart <= nowSec) ? inputSessionStart : nowSec;
+            const item = {
+                id: 'm-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8),
+                text: text,
+                startTs: Math.round(startRaw * 1000) / 1000,
+                endTs: Math.round(nowSec * 1000) / 1000,
+                duration: Math.max(0, Math.round(nowSec - startRaw)),
+                source: 'phone',
+            };
+            pendingHistory.unshift(item);
+            pendingHistory.sort((a, b) => (Number(b.endTs) || 0) - (Number(a.endTs) || 0));
+            pendingHistory = pendingHistory.slice(0, 100);
+            savePendingHistory();
+            updateHistoryBadge();
+            const modalEl = document.getElementById('historyModal');
+            if (modalEl && modalEl.style.display === 'flex') renderHistory();
+            flushPendingHistory();
+            return item;
+        }
+        function formatHistoryTime(ts) {
+            const sec = Number(ts) || 0;
+            if (!sec) return '';
+            const d = new Date(sec * 1000);
+            if (isNaN(d.getTime())) return '';
+            const now = new Date();
+            const pad = n => String(n).padStart(2, '0');
+            const hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+            if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return hm;
+            return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + hm;
+        }
+        function updateHistoryBadge() {
+            const n = mergedHistoryItems().length;
+            if (historyBadge) {
+                historyBadge.hidden = n === 0;
+                historyBadge.textContent = n > 99 ? '99+' : String(n);
+            }
+            if (historyBtn) historyBtn.setAttribute('aria-label', n ? ('输入历史记录，共 ' + n + ' 条') : '输入历史记录');
+            const sub = document.getElementById('historySub');
+            if (sub) sub.textContent = n
+                ? ('共 ' + n + ' 条 · 清空时手机先本地保存，再同步到电脑，最多保留 100 条')
+                : '清空、发送或电脑清屏后自动保存；手机离线时也会先记录在本机';
+        }
+        function setServerHistoryItems(items) {
+            if (!Array.isArray(items)) return;
+            serverHistoryItems = items.filter(isValidHistoryItem).slice(0, 100);
+            saveHistoryCache(serverHistoryItems);
+            reconcilePendingWithServer(serverHistoryItems);
+            updateHistoryBadge();
+            const modalEl = document.getElementById('historyModal');
+            if (modalEl && modalEl.style.display === 'flex') renderHistory();
+            flushPendingHistory();
+        }
+        async function copyTextToClipboard(text) {
+            try {
+                if (navigator.clipboard && window.isSecureContext) {
+                    await navigator.clipboard.writeText(text);
+                    return true;
+                }
+            } catch (e) {}
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.setAttribute('readonly', '');
+                ta.style.position = 'fixed';
+                ta.style.top = '0';
+                ta.style.left = '-9999px';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.focus();
+                ta.select();
+                try { ta.setSelectionRange(0, ta.value.length); } catch (e) {}
+                const ok = document.execCommand && document.execCommand('copy');
+                document.body.removeChild(ta);
+                return !!ok;
+            } catch (e) { return false; }
+        }
+        function appendHistoryCard(item, isCurrent) {
+            const card = document.createElement('div');
+            card.className = 'history-item' + (isCurrent ? ' current' : '');
+            if (item.id) card.dataset.id = item.id;
+            const meta = document.createElement('div');
+            meta.className = 'history-meta';
+            if (isCurrent) {
+                const tag = document.createElement('span');
+                tag.className = 'history-tag';
+                tag.textContent = '当前输入中';
+                meta.appendChild(tag);
+                const dot = document.createElement('span');
+                dot.className = 'history-dot';
+                dot.textContent = '·';
+                meta.appendChild(dot);
+                const note = document.createElement('span');
+                note.textContent = '清空后自动保存到历史';
+                meta.appendChild(note);
+            } else {
+                const timeText = formatHistoryTime(item.endTs || item.startTs);
+                if (timeText) {
+                    const timeEl = document.createElement('span');
+                    timeEl.textContent = timeText;
+                    meta.appendChild(timeEl);
+                    const dot = document.createElement('span');
+                    dot.className = 'history-dot';
+                    dot.textContent = '·';
+                    meta.appendChild(dot);
+                }
+                const chars = document.createElement('span');
+                chars.textContent = item.text.length + ' 字';
+                meta.appendChild(chars);
+                if (item.duration > 0) {
+                    const dot2 = document.createElement('span');
+                    dot2.className = 'history-dot';
+                    dot2.textContent = '·';
+                    meta.appendChild(dot2);
+                    const dur = document.createElement('span');
+                    dur.textContent = '用时 ' + item.duration + ' 秒';
+                    meta.appendChild(dur);
+                }
+            }
+            card.appendChild(meta);
+            const textEl = document.createElement('div');
+            textEl.className = 'history-text';
+            textEl.textContent = item.text;
+            card.appendChild(textEl);
+            const actions = document.createElement('div');
+            actions.className = 'history-actions';
+            const copyBtn = document.createElement('button');
+            copyBtn.type = 'button';
+            copyBtn.className = 'history-act';
+            copyBtn.setAttribute('aria-label', '复制这段输入');
+            copyBtn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1.5 1.5 0 0 1-1.5-1.5v-10A1.5 1.5 0 0 1 4 2h10A1.5 1.5 0 0 1 15.5 3.5V5"/></svg><span>复制</span>';
+            copyBtn.onclick = async () => {
+                const ok = await copyTextToClipboard(item.text);
+                showToast(ok ? '已复制到手机剪贴板' : '复制失败，请长按文字复制');
+            };
+            actions.appendChild(copyBtn);
+            if (!isCurrent) {
+                const fillBtn = document.createElement('button');
+                fillBtn.type = 'button';
+                fillBtn.className = 'history-act primary';
+                fillBtn.textContent = '填回输入框';
+                fillBtn.onclick = () => fillInputFromHistory(item.text);
+                actions.appendChild(fillBtn);
+            }
+            card.appendChild(actions);
+            return card;
+        }
+        function renderHistory() {
+            if (!historyListEl) return;
+            historyListEl.innerHTML = '';
+            const draft = input.value || '';
+            if (draft.trim()) historyListEl.appendChild(appendHistoryCard({ text: draft }, true));
+            mergedHistoryItems().forEach(item => historyListEl.appendChild(appendHistoryCard(item, false)));
+            if (!historyListEl.children.length) {
+                const empty = document.createElement('div');
+                empty.className = 'history-empty';
+                empty.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 12a8.8 8.8 0 1 0 2.7-6.4"/><path d="M3 4.2v5h5"/><path d="M12 7.5v5l3.2 1.9"/></svg><div>还没有输入历史</div><div style="font-size:13px;opacity:.8">清空、发送或电脑清屏后会在这里留下记录</div>';
+                historyListEl.appendChild(empty);
+            }
+        }
+        function resetHistoryClearConfirm() {
+            historyClearArmed = false;
+            if (historyClearTimer) { clearTimeout(historyClearTimer); historyClearTimer = null; }
+            if (historyClearBtn) {
+                historyClearBtn.classList.remove('confirming');
+                historyClearBtn.textContent = '清空';
+            }
+        }
+        function openHistory() {
+            resetHistoryClearConfirm();
+            openModal('historyModal');
+            renderHistory();
+            if (ws && ws.readyState === WebSocket.OPEN) {
+                try { ws.send(JSON.stringify({ type: 'history_list' })); } catch (e) {}
+                flushPendingHistory();
+            }
+        }
+        function fillInputFromHistory(text) {
+            if (!text) return;
+            if (input.value.trim() && input.value !== text) {
+                showToast('输入框已有内容，请先清空再填回');
+                return;
+            }
+            if (debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+            input.value = text;
+            ignoreLength = 0;
+            lastSentText = '';
+            lastSyncAt = -1e9;
+            inputSessionStart = 0;
+            if (autoClearTimer) { clearInterval(autoClearTimer); autoClearTimer = null; }
+            timer.textContent = '';
+            stopTypingAnim();
+            resetHistoryClearConfirm();
+            closeModal('historyModal');
+            try { input.focus(); } catch (e) {}
+            showToast('已填回输入框（未自动发送），继续编辑即可同步', null, null, 3000);
+        }
+        if (historyBtn) historyBtn.onclick = openHistory;
+        if (historyClearBtn) historyClearBtn.onclick = () => {
+            if (!mergedHistoryItems().length) { showToast('暂无历史可清空'); return; }
+            if (!ws || ws.readyState !== WebSocket.OPEN) { showToast('未连接到电脑，无法清空历史'); return; }
+            if (!historyClearArmed) {
+                historyClearArmed = true;
+                historyClearBtn.classList.add('confirming');
+                historyClearBtn.textContent = '再点一次确认';
+                historyClearTimer = setTimeout(resetHistoryClearConfirm, 3000);
+                return;
+            }
+            resetHistoryClearConfirm();
+            try {
+                ws.send(JSON.stringify({ type: 'history_clear' }));
+                // 清空是全局操作：本机待同步队列与缓存一并清掉，避免之后又补传回来
+                pendingHistory = [];
+                pendingSentIds.clear();
+                savePendingHistory();
+                serverHistoryItems = [];
+                saveHistoryCache(serverHistoryItems);
+                updateHistoryBadge();
+                renderHistory();
+                showToast('已清空输入历史');
+            } catch (e) { showToast('清空失败，请重试'); }
+        };
+        // 关闭历史弹窗时复位「清空」的二次确认状态
+        const historyModalEl = document.getElementById('historyModal');
+        if (historyModalEl) historyModalEl.addEventListener('click', (e) => {
+            if (e.target === historyModalEl) resetHistoryClearConfirm();
+        });
+        pendingHistory = loadPendingHistory();
+        setServerHistoryItems(loadHistoryCache());
 
         // ============ 自定义快捷键模块 ============
         // 统一风格的单色线性图标（跟随主题色，不再用彩色 emoji 造成廉价拼贴感）
