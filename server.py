@@ -420,6 +420,39 @@ def _send_unicode_windows(text):
     return True
 
 
+def _send_backspaces_windows(count):
+    """用 SendInput 批量注入退格键（VK_BACK）。逐键 40ms 的旧回退在语音修正时会累积成数百毫秒延迟。"""
+    INPUT, KEYBDINPUT, INPUTUNION, send_input = _get_windows_input_api()
+    import ctypes
+    count = int(count or 0)
+    if count <= 0:
+        return True
+    VK_BACK = 0x08
+    SCAN_BACK = 0x0E
+    KEYEVENTF_KEYUP = 0x0002
+    CHUNK = 64
+    remaining = count
+    while remaining > 0:
+        n = min(remaining, CHUNK)
+        items = []
+        for _ in range(n):
+            items.append(INPUT(type=1, u=INPUTUNION(
+                ki=KEYBDINPUT(VK_BACK, SCAN_BACK, 0, 0, 0))))
+            items.append(INPUT(type=1, u=INPUTUNION(
+                ki=KEYBDINPUT(VK_BACK, SCAN_BACK, KEYEVENTF_KEYUP, 0, 0))))
+        events = (INPUT * len(items))(*items)
+        sent = int(send_input(len(items), events, ctypes.sizeof(INPUT)))
+        if sent != len(items):
+            err = ctypes.get_last_error()
+            raise _TextInjectionError(
+                'SendInput 退格注入 %d/%d 个事件失败（错误码 %s）'
+                % (sent, len(items), err))
+        remaining -= n
+        if remaining > 0:
+            time.sleep(0.002)
+    return True
+
+
 def _clipboard_has_text_windows():
     """当前剪贴板是否含有文本格式（用于决定回退粘贴后能否安全还原）。"""
     try:
@@ -695,11 +728,21 @@ def handle_touch(msg):
 
 def send_backspaces(count):
     global typing_in_progress
+    try:
+        count = int(count or 0)
+    except (TypeError, ValueError):
+        return
     if count <= 0: return
     release_alt()  # 回退输入前先释放保持中的 Alt，避免干扰组合键
     typing_in_progress = True
     try:
-        _mark_injected_input(0.04 * count + 0.1)
+        _mark_injected_input(0.02 * count + 0.1)
+        if platform.system() == 'Windows':
+            try:
+                _send_backspaces_windows(count)
+                return
+            except Exception as e:
+                logger.warning('⚠️ 批量退格失败，回退逐键退格: %s', e)
         for i in range(count):
             pyautogui.press('backspace')
             if i < count - 1: time.sleep(0.04)
@@ -961,8 +1004,27 @@ def validate_hotkey(hotkey):
     return str(hotkey or '').strip().lower() in ALLOWED_HOTKEYS
 
 
+def _disable_nagle_for_request(req):
+    """为 WebSocket 连接关闭 Nagle：小包实时同步避免 40~200ms 的 Nagle/延迟 ACK 卡顿。"""
+    try:
+        tr = getattr(req, 'transport', None)
+        if tr is None:
+            proto = getattr(req, '_protocol', None)
+            tr = getattr(proto, 'transport', None) if proto is not None else None
+        if tr is None:
+            return False
+        sock = tr.get_extra_info('socket')
+        if sock is None:
+            return False
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return True
+    except Exception:
+        return False
+
+
 async def handle_websocket(req):
     """手机端 WebSocket：连接码鉴权 + 阻塞 GUI 操作全部下沉到线程池。"""
+    _disable_nagle_for_request(req)
     if not ws_authorized(req):
         logger.warning('⛔ 拒绝未授权连接（连接码无效），来自 %s', req.remote)
         ws = web.WebSocketResponse()
@@ -1293,8 +1355,8 @@ async def handle_connect_page(req):
     body = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>豆包喵喵 · 连接手机</title><style>
-:root{color-scheme:light dark;--p:#236488;--on-p:#ffffff;--pc:#c7e7ff;--on-pc:#004c6d;--s:#f6fafe;--on-s:#181c20;--sv:#41484d;--sc:#f1f4f9;--sh:#ffffff;--olv:#c1c7ce}
-@media(prefers-color-scheme:dark){:root{--p:#93cdf6;--on-p:#00344c;--pc:#004c6d;--on-pc:#c7e7ff;--s:#101417;--on-s:#dfe3e7;--sv:#c1c7ce;--sc:#181c20;--sh:#004c6d;--olv:#41484d}}
+:root{color-scheme:light dark;--p:#8d495a;--on-p:#ffffff;--pc:#ffd9df;--on-pc:#713342;--s:#fff8f7;--on-s:#22191b;--sv:#524345;--sc:#fff0f1;--sh:#ffd9df;--olv:#d6c2c4}
+@media(prefers-color-scheme:dark){:root{--p:#ffb1c1;--on-p:#551d2c;--pc:#713342;--on-pc:#ffd9df;--s:#191113;--on-s:#efdee0;--sv:#d6c2c4;--sc:#22191b;--sh:#5b3f45;--olv:#524345}}
 *{box-sizing:border-box}body{margin:0;padding:32px 20px;background:var(--s);color:var(--on-s);
 font-family:Roboto,"Noto Sans SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif;text-align:center}
 .card{max-width:480px;margin:0 auto;background:var(--sc);border-radius:28px;padding:28px;box-shadow:0 1px 2px rgba(0,0,0,.12)}
@@ -2672,15 +2734,26 @@ def run_gui_mode():
     splash_set(45, '正在创建界面窗口…')
     global _gui_window
     try:
+        # 默认窗口给足呼吸空间（三块内容不再靠压缩间距硬塞）；按屏幕尺寸自适应上限
+        try:
+            if platform.system() == 'Windows':
+                _sw = ctypes.windll.user32.GetSystemMetrics(0)
+                _sh = ctypes.windll.user32.GetSystemMetrics(1)
+                _win_w = min(1040, max(900, _sw - 120))
+                _win_h = min(780, max(640, _sh - 120))
+            else:
+                _win_w, _win_h = 1040, 780
+        except Exception:
+            _win_w, _win_h = 1040, 780
         _gui_window = webview.create_window(
             "豆包喵喵",
             url,
-            width=960,
-            height=680,
-            min_size=(820, 620),
+            width=_win_w,
+            height=_win_h,
+            min_size=(900, 620),
             resizable=True,
             js_api=webview_api,
-            background_color='#F5F5F7',
+            background_color='#FFF8F7',
         )
     except Exception as e:
         # 原生窗口创建失败时降级：浏览器打开桌面页 + 托盘常驻，保证功能可用

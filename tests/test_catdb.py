@@ -682,12 +682,17 @@ class TestV240Fixes(CatDBTestCase):
         self.assertIn('100dvh', phone)
         self.assertIn('border-radius: var(--md-shape-xl) var(--md-shape-xl) 0 0', phone, '手机弹窗应为 M3 Bottom Sheet')
         self.assertIn('/cat_icon.svg', phone)
-        self.assertIn('type="range" id="debounceDelay"', phone, '发送延迟应为 M3 Slider')
+        self.assertIn('type="range" id="debounceDelay"', phone, '同步间隔应为 M3 Slider')
         self.assertIn('type="range" id="autoClearDelay"', phone, '自动清空应为 M3 Slider')
         self.assertIn('class="switch"><input type="checkbox" id="detectKeyboard"', phone, '无法原生 checkbox，应为 M3 Switch')
-        self.assertIn('height: 32px; padding: 0 12px;', phone, 'M3 chips 高 32dp')
+        self.assertIn('height: 40px; padding: 0 14px;', phone, '手机端 chips 需保证 40dp 易点按高度')
+        self.assertIn('font-size: 18px; line-height: 30px;', phone, '手机输入框需保持 18px 可读字号')
+        self.assertIn('--cat: #5D4037', phone) if '--cat:' in phone else self.assertIn('#5D4037', phone, '必须保留原棕色猫猫')
+        self.assertIn('font-size: 26px;', phone, '手机端品牌标题需保持 26px')
         self.assertIn('width: 56px; height: 56px; border: none; border-radius: var(--md-shape-lg);', phone, 'M3 FAB 56dp/16dp 圆角')
         self.assertEqual(phone.count('class="palette-chip'), 4)
+        self.assertIn('class="logo">🐱</span>', desk, '桌面品牌喵喵保持原样')
+        self.assertIn('width: 30px; height: 30px; border-radius: 9px;', desk, '保留原橙色品牌标识容器')
         self.assertIn('/cat_icon.svg', read('server.py'))
         self.assertIn('handle_icon', read('server.py'))
 
@@ -715,6 +720,127 @@ class TestV240Fixes(CatDBTestCase):
         self.assertIn('compositionstart', phone)
         self.assertIn('compositionend', phone)
         self.assertIn('image_result', phone)
+
+    def test_interaction_layout_and_edge_case_regressions(self):
+        """v2.5.0 交互/布局审计：分割栏、弹窗遮罩、底部抽屉、撤销、XSS、响应式。"""
+        desk = read('www/desktop.html')
+        phone = read('www/index.html')
+        srv_src = read('server.py')
+
+        # 桌面：只有一条分割线，无原生 resize 手柄；记忆布局使用版本迁移；顶部卡片不被挤压出滚动条
+        self.assertNotIn('resize: vertical', desk)
+        self.assertIn('LOG_LAYOUT_VERSION = \'3\'', desk)
+        self.assertIn('MIN_LOG = 96, DEFAULT_LOG = 132, MIN_PANES = 420', desk)
+        self.assertIn('role="separator"', desk)
+        self.assertIn("drag.addEventListener('dblclick'", desk)
+        self.assertIn("drag.addEventListener('keydown'", desk)
+        self.assertIn('max-height: 720px', desk, '矮窗口应切换为工作区整体滚动，而不是压扁卡片')
+        self.assertIn('scrollbar-width: none', desk)
+        self.assertIn('--md-scrim: rgba(0, 0, 0, .32)', desk)
+        self.assertIn("e.key !== 'Escape'", desk)
+
+        # 手机：M3 底部抽屉真实拖拽手柄（吸顶、任意滚动位置可拖）、Snackbar 撤销、转义、无原生 alert
+        self.assertIn('--md-scrim: rgba(0, 0, 0, .32)', phone)
+        self.assertNotIn('alert(', phone, '手机端不应再使用破坏 M3 观感与流程的原生 alert')
+        self.assertIn('position: sticky; top: 0; z-index: 3;', phone)
+        self.assertNotIn("if (modal.scrollTop > 0) return;", phone)
+        self.assertIn('escHtml(item.name)', phone)
+        self.assertIn('HK_ICONS', phone)
+        self.assertIn("iconKey: 'switch'", phone)
+        self.assertNotIn("!(h.type === 'action' && h.action === 'enter')", phone, '自定义回车动作快捷键不能在重载时被静默删除')
+        self.assertIn('Array.isArray(list)', phone)
+        self.assertIn("showToast('已清空', '撤销'", phone)
+        self.assertIn('max-width: 560px', phone, '网页端在平板/桌面浏览器应保持限宽手机壳居中')
+        self.assertIn('width: min(100vw, 560px)', phone)
+        self.assertIn('position: absolute; z-index: 20;', phone, '触控板/拍照按钮应锚定在纸卡内部而不是视口边缘')
+        self.assertIn('.tp-fab { left: 14px; bottom: 14px;', phone)
+        self.assertIn('scrollbar-width: none', phone)
+        self.assertIn('默认 <span class="key-cap">F9</span>', phone)
+
+        # 桌面窗口自适应放大，避免靠压缩间距硬塞
+        self.assertIn('min(1040', srv_src)
+        self.assertIn('min(780', srv_src)
+        self.assertIn("background_color='#FFF8F7'", srv_src)
+
+    def test_low_latency_sync_scheduler_and_injection(self):
+        """低延迟同步：默认 120ms 节流+尾沿；语音听写 composition 可流式；拼音不泄露；退格批量化；TCP_NODELAY。"""
+        phone = read('www/index.html')
+        self.assertIn('min="50" max="1000" step="10" value="120"', phone)
+        self.assertIn('同步间隔', phone)
+        self.assertIn('function syncIntervalMs()', phone)
+        self.assertIn('function isDictationComposition(text)', phone)
+        self.assertIn("addEventListener('compositionupdate'", phone)
+        self.assertIn('composingStreamable', phone)
+        self.assertIn('flushTextNow()', phone)
+        self.assertIn('lastSyncAt', phone)
+        self.assertIn("syncSchedulerV2", phone)
+        self.assertNotIn('debounceDelayInput.value = \'500\'', phone)
+        self.assertIn("let lastSyncAt = -1e9", phone)
+
+        srv_src = read('server.py')
+        self.assertIn('def _send_backspaces_windows(count)', srv_src)
+        self.assertIn('def _disable_nagle_for_request(req)', srv_src)
+        self.assertIn('TCP_NODELAY', srv_src)
+
+        # _disable_nagle_for_request 调用 setsockopt
+        calls = []
+        class FakeSock:
+            def setsockopt(self, level, opt, val):
+                calls.append((level, opt, val))
+        class FakeTransport:
+            def get_extra_info(self, name):
+                return FakeSock() if name == 'socket' else None
+        class FakeReq:
+            transport = FakeTransport()
+        self.assertTrue(srv._disable_nagle_for_request(FakeReq()))
+        self.assertEqual(calls, [(srv.socket.IPPROTO_TCP, srv.socket.TCP_NODELAY, 1)])
+        self.assertFalse(srv._disable_nagle_for_request(object()))
+
+        # _send_backspaces_windows 批量构建 SendInput 事件（不再逐键 40ms sleep）
+        class FakeMeta(type):
+            def __mul__(cls, n):
+                return lambda *items: list(items)
+        class FakeKi(metaclass=FakeMeta):
+            def __init__(self, *args):
+                self.args = args
+        class FakeInput(metaclass=FakeMeta):
+            def __init__(self, type=0, u=None):
+                self.type = type
+                self.u = u
+        sent_calls = []
+        def fake_send_input(n, events, size):
+            sent_calls.append((n, len(events), events[0]))
+            return n
+        fake_api = (FakeInput, FakeKi, lambda *a, **k: a[0] if a else k.get('ki'), fake_send_input)
+        with mock.patch.object(srv, '_get_windows_input_api', return_value=fake_api), \
+             mock.patch('ctypes.sizeof', return_value=40), \
+             mock.patch.object(srv.time, 'sleep') as sleep_mock:
+            self.assertTrue(srv._send_backspaces_windows(3))
+            self.assertEqual(sent_calls[-1][:2], (6, 6))
+            self.assertEqual(sent_calls[-1][2].u.args[0], 0x08)  # VK_BACK
+            sleep_mock.assert_not_called()
+            sent_calls.clear()
+            srv._send_backspaces_windows(70)
+            self.assertEqual([c[0] for c in sent_calls], [128, 12])  # 64 键 + 6 键
+            sleep_mock.assert_called_once_with(0.002)
+
+        # apply_text_diff 增量：被替换部分只退格 2 个并补新字
+        old_synced = srv.synced_text
+        try:
+            srv.synced_text = ''
+            srv.rebase_triggered = False
+            srv.pending_strip_punctuation = False
+            with mock.patch.object(srv, 'type_text') as tt, \
+                 mock.patch.object(srv, 'send_backspaces') as sb, \
+                 mock.patch.object(srv, 'update_live_typing'):
+                srv.apply_text_diff('你好世界')
+                self.assertEqual(sb.call_count, 0)
+                self.assertEqual(tt.call_args[0][0], '你好世界')
+                srv.apply_text_diff('你好朋友')
+                sb.assert_called_once_with(2)
+                self.assertEqual(tt.call_args[0][0], '朋友')
+        finally:
+            srv.synced_text = old_synced
 
 
 if __name__ == '__main__':
