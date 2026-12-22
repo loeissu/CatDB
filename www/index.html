@@ -690,7 +690,7 @@
         document.getElementById('settingsBtn').onclick = () => openModal('settingsModal');
         document.getElementById('helpBtn').onclick = () => openModal('helpModal');
         document.querySelectorAll('.modal-overlay').forEach(el => el.onclick = (e) => { if(e.target === el) closeModal(el.id); });
-        document.getElementById('clearBtn').onclick = performClearWithBlur;
+        document.getElementById('clearBtn').onclick = () => performClearWithBlur(true);
 
         const debounceDelayInput = document.getElementById('debounceDelay');
         const autoClearDelayInput = document.getElementById('autoClearDelay');
@@ -822,6 +822,11 @@
                 status.textContent = '已连接'; status.className = 'status-badge connected';
                 try { ws.send(JSON.stringify({ type: 'config', detectKeyboard: detectKeyboardInput.checked })); } catch (e) {}
                 hbStart();
+                // 重连后补发断线期间尚未同步的输入，避免“断线时打的字丢失”
+                if (input.value) {
+                    if (debounceTimer) clearTimeout(debounceTimer);
+                    debounceTimer = setTimeout(sendTextDiff, 60);
+                }
             };
             ws.onclose = (e) => {
                 hbStop();
@@ -841,8 +846,11 @@
                 let data;
                 try { data = JSON.parse(e.data); } catch (err) { return; }
                 if (data.type === 'pong') lastPong = Date.now();
-                else if(data.type === 'clear') performClear();
-                else if(data.type === 'clear_with_blur') performClearWithBlur();
+                else if(data.type === 'clear') performClear(false);
+                else if(data.type === 'clear_with_blur') performClearWithBlur(false);
+                else if(data.type === 'image_result') {
+                    if (window.__flashImg) window.__flashImg(data.ok ? '已粘贴到电脑光标处 ✓' : ('图片粘贴失败：' + (data.info || '未知错误')), data.ok ? 'ok' : 'err');
+                }
                 else if(data.type === 'rebase') {
                     ignoreLength = input.value.length; lastSentText = ''; status.textContent = '电脑介入';
                     setTimeout(() => { if(ws && ws.readyState===1) status.textContent='已连接'; }, 2000);
@@ -850,29 +858,35 @@
             };
         }
 
-        function performClear() {
-            if(debounceTimer) clearTimeout(debounceTimer);
-            sendTextDiff();
+        // flush=true：用户主动清空（按钮/自动清空/回车发送），先把还没发出的最新文字补齐再重置；
+        // flush=false：电脑端发来的清空/清屏，丢弃手机待发内容且不回传，避免把旧文字又打回电脑。
+        function performClear(flush) {
+            if (flush === undefined) flush = true;
+            if(debounceTimer) { clearTimeout(debounceTimer); debounceTimer = null; }
+            if(flush) sendTextDiff();
             input.value = ''; ignoreLength = 0; lastSentText = '';
-            if(ws && ws.readyState===1) ws.send(JSON.stringify({ type: 'reset' }));
-            if(autoClearTimer) { clearInterval(autoClearTimer); timer.textContent=''; }
+            if(ws && ws.readyState===1) { try { ws.send(JSON.stringify({ type: 'reset' })); } catch (e) {} }
+            if(autoClearTimer) { clearInterval(autoClearTimer); autoClearTimer = null; }
+            timer.textContent = '';
         }
 
-        function performClearWithBlur() {
-            performClear(); input.blur();
+        function performClearWithBlur(flush) {
+            performClear(flush); input.blur();
             requestAnimationFrame(() => requestAnimationFrame(() => input.focus()));
         }
 
         let typingIdleTimer = null;
+        let composing = false;
         function stopTypingAnim() { catAnim.classList.remove('typing'); }
-        input.addEventListener('input', () => {
+
+        function scheduleTextSync() {
             catAnim.classList.add('typing');
             if (typingIdleTimer) clearTimeout(typingIdleTimer);
             typingIdleTimer = setTimeout(stopTypingAnim, 900);
             // 输入法换行：视为发送，同步到电脑回车后立即清空手机输入框
             if (input.value.includes('\n')) {
                 stopTypingAnim();
-                performClear();
+                performClear(true);
                 return;
             }
             const delay = parseInt(debounceDelayInput.value) || 500;
@@ -880,17 +894,26 @@
             debounceTimer = setTimeout(() => {
                 sendTextDiff(); catAnim.classList.remove('typing');
             }, delay);
-            
+
             const acDelay = parseInt(autoClearDelayInput.value) || 0;
-            if(autoClearTimer) clearInterval(autoClearTimer);
+            if(autoClearTimer) { clearInterval(autoClearTimer); autoClearTimer = null; }
             if(acDelay > 0 && input.value) {
                 autoClearCountdown = acDelay; timer.textContent = `${autoClearCountdown}s后清空`;
                 autoClearTimer = setInterval(() => {
                     autoClearCountdown--;
-                    if(autoClearCountdown <= 0) { clearInterval(autoClearTimer); performClearWithBlur(); }
+                    if(autoClearCountdown <= 0) { clearInterval(autoClearTimer); autoClearTimer = null; performClearWithBlur(true); }
                     else timer.textContent = `${autoClearCountdown}s后清空`;
                 }, 1000);
             } else timer.textContent = '';
+        }
+
+        // 输入法组合期间（拼音候选、手写/语音中间态）不发同步，等 compositionend 再计时，
+        // 避免把未确认的拼音字母先同步到电脑造成重复或乱码。
+        input.addEventListener('compositionstart', () => { composing = true; });
+        input.addEventListener('compositionend', () => { composing = false; scheduleTextSync(); });
+        input.addEventListener('input', (e) => {
+            if (composing || (e && e.isComposing)) return;
+            scheduleTextSync();
         });
 
         function sendTextDiff() {
@@ -899,7 +922,9 @@
             const effective = full.substring(ignoreLength);
             if(effective === lastSentText) return;
             if(ws && ws.readyState===1) {
-                ws.send(JSON.stringify({ type: 'diff', oldText: lastSentText, newText: effective }));
+                try {
+                    ws.send(JSON.stringify({ type: 'diff', oldText: lastSentText, newText: effective }));
+                } catch (err) { return; }
                 const diff = effective.length - lastSentText.length;
                 if(diff > 0) totalSent += diff;
                 stats.textContent = `已同步 ${totalSent} 字`;
@@ -1001,7 +1026,7 @@
             if (!ws || ws.readyState !== WebSocket.OPEN) { alert('未连接到电脑，请先连接'); return; }
             // 回车动作：电脑端按回车确认输入，同时清空手机端文字
             if (item.type === 'action' && item.action === 'enter') {
-                performClearWithBlur();
+                performClearWithBlur(true);
             }
             ws.send(JSON.stringify({ type: 'shortcut', sc: item }));
             // 收起键盘，让用户看到电脑端执行效果后继续输入
@@ -1325,6 +1350,7 @@
             if (imgStatusTimer) clearTimeout(imgStatusTimer);
             imgStatusTimer = setTimeout(() => { el.textContent = ''; el.className = ''; }, 3500);
         }
+        window.__flashImg = flashImg;
         function openImgPicker(inputEl) { if (inputEl) inputEl.click(); }
         async function handleImageFile(inputEl) {
             const file = inputEl.files && inputEl.files[0];
@@ -1339,7 +1365,7 @@
             try {
                 const dataUrl = await downscale(await fileToDataUrl(file), 1600);
                 ws.send(JSON.stringify({ type: 'image', name: file.name || 'photo', data: dataUrl }));
-                flashImg('已发送，电脑粘贴到光标处 ✓', 'ok');
+                flashImg('图片发送中…');
                 stopTypingAnim();
             } catch (err) {
                 flashImg('图片发送失败', 'err');

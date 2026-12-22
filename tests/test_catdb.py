@@ -64,9 +64,14 @@ srv = _load_server()
 
 
 class FakeReq:
-    def __init__(self, query=None, remote='127.0.0.1'):
+    def __init__(self, query=None, remote='127.0.0.1', headers=None, body=None):
         self.query = query or {}
         self.remote = remote
+        self.headers = headers if headers is not None else {}
+        self.body = body
+
+    async def json(self):
+        return self.body
 
 
 class CatDBTestCase(unittest.TestCase):
@@ -81,7 +86,15 @@ class CatDBTestCase(unittest.TestCase):
             'rebase_triggered': srv.rebase_triggered,
             'touchpad_enabled': srv.touchpad_enabled,
             '_allow_exit': srv._allow_exit,
+            'LOG_VERSION': srv.LOG_VERSION,
+            'live_typing_text': srv.live_typing_text,
+            'live_typing_ts': srv.live_typing_ts,
+            '_live_entry': srv._live_entry,
+            '_live_start_ts': srv._live_start_ts,
+            '_injected_input_until': srv._injected_input_until,
+            '_unicode_fallback_warned': srv._unicode_fallback_warned,
         }
+        self._saved_logs = list(srv.LOG_BUFFER)
         srv.AUTH_TOKEN = 'test-token-123'   # 固定测试连接码，不触碰真实 %APPDATA%
         srv.CONFIG['hotkey'] = None
         srv.CONFIG['port'] = 5000
@@ -89,6 +102,9 @@ class CatDBTestCase(unittest.TestCase):
     def tearDown(self):
         for k, v in self._saved.items():
             setattr(srv, k, dict(v) if k == 'CONFIG' else v)
+        with srv.LOG_BUFFER_LOCK:
+            srv.LOG_BUFFER.clear()
+            srv.LOG_BUFFER.extend(self._saved_logs)
 
 
 # ==========================================================================
@@ -419,6 +435,251 @@ class TestInputPipelineIsolation(CatDBTestCase):
         self.assertIn('down and not prev_down', poll)
         self.assertNotIn('SetWindowsHookEx', poll)
         self.assertNotIn('Listener', poll)
+
+
+# ==========================================================================
+# 六、v2.4.0：无剪贴板 Unicode 直输 / 安全 / 性能 / UI 回归
+# ==========================================================================
+class TestV240Fixes(CatDBTestCase):
+
+    def test_windows_typing_uses_unicode_without_touching_clipboard(self):
+        """核心回归：默认上屏不得读写剪贴板（旧剪贴板内容被提前粘出的根因）。"""
+        calls = {'segments': [], 'enter': 0}
+
+        def fake_press(k):
+            if k == 'enter':
+                calls['enter'] += 1
+
+        fake_pyautogui = types.SimpleNamespace(press=fake_press, hotkey=lambda *a: None)
+        with mock.patch.object(srv.platform, 'system', return_value='Windows'), \
+             mock.patch.object(srv, '_send_unicode_windows',
+                               side_effect=lambda s: calls['segments'].append(s)), \
+             mock.patch.object(srv.pyperclip, 'copy',
+                               side_effect=AssertionError('不得写入剪贴板')), \
+             mock.patch.object(srv.pyperclip, 'paste',
+                               side_effect=AssertionError('不得读取剪贴板')), \
+             mock.patch.object(srv, 'release_alt', lambda: None), \
+             mock.patch.object(srv, 'pyautogui', fake_pyautogui), \
+             mock.patch.object(srv, '_mark_injected_input', lambda *a, **k: None):
+            srv.type_text('你好\n世界')
+        self.assertEqual(calls['segments'], ['你好', '世界'])
+        self.assertEqual(calls['enter'], 1)
+        self.assertFalse(srv.typing_in_progress)
+
+    def test_unicode_failure_falls_back_to_protected_clipboard(self):
+        fb = []
+        fake_pyautogui = types.SimpleNamespace(press=lambda k: None, hotkey=lambda *a: None)
+        with mock.patch.object(srv.platform, 'system', return_value='Windows'), \
+             mock.patch.object(srv, '_send_unicode_windows',
+                               side_effect=srv._TextInjectionError('blocked')), \
+             mock.patch.object(srv, '_paste_text_via_clipboard',
+                               side_effect=lambda seg, **kw: fb.append(seg)), \
+             mock.patch.object(srv, 'release_alt', lambda: None), \
+             mock.patch.object(srv, 'pyautogui', fake_pyautogui), \
+             mock.patch.object(srv, '_mark_injected_input', lambda *a, **k: None):
+            srv.type_text('测试文本')
+        self.assertEqual(fb, ['测试文本'])
+
+    def test_type_text_source_no_default_clipboard_paste(self):
+        src = inspect.getsource(srv.type_text)
+        self.assertIn('_send_unicode_windows', src)
+        self.assertNotIn('pyperclip', src)
+        self.assertNotIn("hotkey('ctrl', 'v')", src)
+
+    def test_utf16_units_cover_chinese_and_emoji_surrogates(self):
+        units = srv._utf16_units('A中😀')
+        self.assertEqual(units, [0x41, 0x4E2D, 0xD83D, 0xDE00])
+        self.assertEqual(len(srv._utf16_units('你好🙂')), 4)
+
+    @unittest.skipUnless(sys.platform.startswith('win'), '仅 Windows 校验 Win32 INPUT 布局')
+    def test_sendinput_struct_layout_matches_win32(self):
+        import ctypes
+        INPUT, _KEYBDINPUT, _INPUTUNION, _send = srv._get_windows_input_api()
+        expected = 40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28
+        self.assertEqual(ctypes.sizeof(INPUT), expected)
+
+    def test_clipboard_fallback_restores_only_if_unchanged(self):
+        clip = {'text': 'orig', 'seq': 10}
+        events = []
+
+        def fake_copy(t):
+            clip['text'] = t
+            clip['seq'] += 1
+
+        def fake_sleep(_):
+            # 模拟等待期间用户自己复制了新内容
+            clip['text'] = 'user-new'
+            clip['seq'] = 99
+
+        fake_gui = types.SimpleNamespace(hotkey=lambda *a: events.append(a))
+        with mock.patch.object(srv.platform, 'system', return_value='Windows'), \
+             mock.patch.object(srv, '_clipboard_has_text_windows', return_value=True), \
+             mock.patch.object(srv.pyperclip, 'paste', side_effect=lambda: clip['text']), \
+             mock.patch.object(srv.pyperclip, 'copy', side_effect=fake_copy), \
+             mock.patch.object(srv, '_clipboard_sequence_windows', side_effect=lambda: clip['seq']), \
+             mock.patch.object(srv, 'pyautogui', fake_gui), \
+             mock.patch.object(srv.time, 'sleep', side_effect=fake_sleep):
+            srv._paste_text_via_clipboard('synced')
+        self.assertEqual(clip['text'], 'user-new', '不能覆盖用户期间复制的内容')
+        self.assertEqual(events, [('ctrl', 'v')])
+
+    def test_clipboard_fallback_restores_original_when_untouched(self):
+        clip = {'text': 'orig', 'seq': 10}
+
+        def fake_copy(t):
+            clip['text'] = t
+            clip['seq'] += 1
+
+        fake_gui = types.SimpleNamespace(hotkey=lambda *a: None)
+        with mock.patch.object(srv.platform, 'system', return_value='Windows'), \
+             mock.patch.object(srv, '_clipboard_has_text_windows', return_value=True), \
+             mock.patch.object(srv.pyperclip, 'paste', side_effect=lambda: clip['text']), \
+             mock.patch.object(srv.pyperclip, 'copy', side_effect=fake_copy), \
+             mock.patch.object(srv, '_clipboard_sequence_windows', side_effect=lambda: clip['seq']), \
+             mock.patch.object(srv, 'pyautogui', fake_gui), \
+             mock.patch.object(srv.time, 'sleep', lambda *_: None):
+            srv._paste_text_via_clipboard('synced')
+        self.assertEqual(clip['text'], 'orig')
+
+    def test_sensitive_local_pages_reject_lan_clients(self):
+        class Capture:
+            def __init__(self, *a, **kw):
+                self.kw = kw
+
+        with mock.patch.object(srv.web, 'Response', Capture):
+            r1 = asyncio.run(srv.handle_connect_page(FakeReq(remote='192.168.1.9')))
+            r2 = asyncio.run(srv.handle_qr(FakeReq(remote='192.168.1.9')))
+        self.assertEqual(r1.kw.get('status'), 403)
+        self.assertEqual(r2.kw.get('status'), 403)
+
+    def test_local_request_guard_blocks_csrf_and_dns_rebinding(self):
+        ok = FakeReq(headers={'Host': '127.0.0.1:5000', 'Origin': 'http://127.0.0.1:5000'})
+        self.assertTrue(srv.is_trusted_local_request(ok))
+        self.assertTrue(srv.is_trusted_local_request(FakeReq()))
+        self.assertFalse(srv.is_trusted_local_request(FakeReq(remote='192.168.1.9')))
+        self.assertFalse(srv.is_trusted_local_request(FakeReq(headers={'Host': 'evil.example:5000'})))
+        self.assertFalse(srv.is_trusted_local_request(FakeReq(headers={'Origin': 'https://evil.example'})))
+        self.assertFalse(srv.is_trusted_local_request(FakeReq(headers={'Origin': 'http://127.0.0.1:9999'})))
+        self.assertFalse(srv.is_trusted_local_request(FakeReq(headers={'Sec-Fetch-Site': 'cross-site'})))
+        self.assertTrue(srv.is_trusted_local_request(FakeReq(headers={'Host': 'localhost:5000', 'Sec-Fetch-Site': 'same-origin'})))
+        # 桌面 pywebview 用 file:// 页面加载本机二维码图片时可能是 cross-site，展示页仍应放行
+        self.assertTrue(srv.is_local_page_request(FakeReq(headers={'Host': '127.0.0.1:5000', 'Sec-Fetch-Site': 'cross-site'})))
+        self.assertFalse(srv.is_local_page_request(FakeReq(remote='192.168.1.9')))
+        self.assertFalse(srv.is_local_page_request(FakeReq(headers={'Host': 'evil.example:5000'})))
+
+    def test_api_action_rejects_non_json_and_cross_origin(self):
+        def fake_json(data, status=200):
+            return ('json', data, status)
+
+        with mock.patch.object(srv, '_json', side_effect=fake_json):
+            r1 = asyncio.run(srv.handle_api_action(FakeReq(
+                headers={'Host': '127.0.0.1:5000', 'Content-Type': 'text/plain'},
+                body={'action': 'stop'})))
+            r2 = asyncio.run(srv.handle_api_action(FakeReq(
+                headers={'Host': '127.0.0.1:5000', 'Origin': 'https://evil.example',
+                         'Content-Type': 'application/json'},
+                body={'action': 'stop'})))
+        self.assertEqual(r1[2], 415)
+        self.assertEqual(r2[2], 403)
+
+    def test_config_write_is_atomic_and_updates_preserve_keys(self):
+        import tempfile
+        import shutil
+        tmp = tempfile.mkdtemp(prefix='catdb-test-')
+        try:
+            with mock.patch.object(srv, 'catdb_config_dir', return_value=tmp):
+                srv.save_catdb_config({'a': 1})
+                srv.update_catdb_config(b=2)
+                cfg = srv.load_catdb_config()
+                self.assertEqual(cfg, {'a': 1, 'b': 2})
+                self.assertFalse(os.path.exists(os.path.join(tmp, 'config.json.tmp')))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_hotkey_clear_resets_context_even_without_clients(self):
+        srv.synced_text = 'abc'
+        srv.rebase_triggered = True
+        srv.update_live_typing('abc')
+        srv.clear_synced_text_state()
+        self.assertEqual(srv.synced_text, '')
+        self.assertTrue(srv.pending_strip_punctuation)
+        self.assertEqual(srv.live_typing_text, '')
+        src = inspect.getsource(srv._process_input_events)
+        self.assertIn('clear_synced_text_state()', src)
+        self.assertIn('_injected_input_until', src)
+
+    def test_log_version_bumps_when_live_line_updates_in_place(self):
+        before = srv.LOG_VERSION
+        srv.update_live_typing('字')
+        v1 = srv.LOG_VERSION
+        p1 = srv.get_logs_payload()
+        srv.update_live_typing('字字')
+        v2 = srv.LOG_VERSION
+        p2 = srv.get_logs_payload()
+        self.assertGreater(v1, before)
+        self.assertGreater(v2, v1)
+        self.assertEqual(p1['version'], v1)
+        self.assertEqual(p1['logs'][-1]['msg'], '📱 正在输入：字', '返回的是副本，不被后续更新篡改')
+        self.assertEqual(p2['logs'][-1]['msg'], '📱 正在输入：字字')
+        self.assertEqual(p2['version'], v2)
+
+    def test_status_reports_input_mode(self):
+        with mock.patch.object(srv.platform, 'system', return_value='Windows'), \
+             mock.patch.object(srv, 'get_local_ip', return_value='192.168.1.5'), \
+             mock.patch.object(srv, 'list_ips', return_value=['192.168.1.5']), \
+             mock.patch.object(srv, 'service_is_running', return_value=True):
+            self.assertEqual(srv.build_status_payload()['input_mode'], 'unicode')
+        with mock.patch.object(srv.platform, 'system', return_value='Linux'), \
+             mock.patch.object(srv, 'get_local_ip', return_value='192.168.1.5'), \
+             mock.patch.object(srv, 'list_ips', return_value=['192.168.1.5']), \
+             mock.patch.object(srv, 'service_is_running', return_value=True):
+            self.assertEqual(srv.build_status_payload()['input_mode'], 'clipboard')
+
+    def test_hotkey_allowlist_and_as_bool(self):
+        self.assertTrue(srv.validate_hotkey('f9'))
+        self.assertFalse(srv.validate_hotkey('f13'))
+        self.assertFalse(srv.validate_hotkey('; calc'))
+        self.assertEqual(srv.WebviewAPI().set_hotkey('f13')['success'], False)
+        self.assertFalse(srv._as_bool('false', True))
+        self.assertTrue(srv._as_bool('true'))
+        self.assertFalse(srv._as_bool(0))
+
+    def test_phone_reachable_192_168_ip_preferred_over_172_virtual(self):
+        """172.28.*（VPN/WSL 虚拟网卡）不能排在 192.168.* 前面，否则默认二维码手机扫了连不上。"""
+        self.assertLess(srv._ip_priority('192.168.9.11'), srv._ip_priority('172.28.176.1'))
+        self.assertLess(srv._ip_priority('10.0.0.5'), srv._ip_priority('172.28.176.1'))
+        self.assertLess(srv._ip_priority('172.20.1.1'), srv._ip_priority('8.8.8.8'))
+        with mock.patch.dict(sys.modules, {'netifaces': None}), \
+             mock.patch.object(srv.socket, 'gethostbyname_ex',
+                               return_value=('h', [], ['172.28.176.1', '192.168.9.11'])):
+            srv._IPS_CACHE.update(ts=0.0, ips=[])
+            ips = srv._detect_list_ips()
+        self.assertEqual(ips[0], '192.168.9.11')
+
+    def test_port_probe_excludes_reuseaddr_on_windows(self):
+        src = inspect.getsource(srv.check_port_available)
+        self.assertIn('SO_EXCLUSIVEADDRUSE', src)
+        self.assertIn("platform.system() == 'Windows'", src)
+
+    def test_logging_uses_rotation(self):
+        src = read('server.py')
+        self.assertIn('RotatingFileHandler', src)
+        self.assertIn('maxBytes=2 * 1024 * 1024', src)
+
+    def test_frontend_v240_perf_and_clear_regressions(self):
+        desk = read('www/desktop.html')
+        self.assertNotIn('setInterval(refresh, 5000)', desk)
+        self.assertIn('lastLogVersion', desk)
+        self.assertIn('statusSignature', desk)
+        self.assertIn('document.hidden', desk)
+        self.assertIn('inputModeText', desk)
+        self.assertIn('if (document.activeElement !==', desk)
+        phone = read('www/index.html')
+        self.assertIn('performClearWithBlur(false)', phone)
+        self.assertIn('performClearWithBlur(true)', phone)
+        self.assertIn('compositionstart', phone)
+        self.assertIn('compositionend', phone)
+        self.assertIn('image_result', phone)
 
 
 if __name__ == '__main__':

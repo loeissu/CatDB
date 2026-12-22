@@ -25,6 +25,7 @@ import re
 import os
 import signal
 import webbrowser
+from urllib.parse import urlsplit
 from aiohttp import web
 import aiohttp
 
@@ -69,7 +70,7 @@ try:
 except ImportError:
     webview = None
 
-__version__ = "2.3.1"
+__version__ = "2.4.0"
 
 # 兼容 Windows 打包后控制台默认 GBK 编码，避免输出 emoji 时 UnicodeEncodeError
 try:
@@ -86,9 +87,14 @@ logging.basicConfig(
 )
 logger = logging.getLogger('catdb')
 
-# 剪贴板操作锁 / 已同步文本状态锁（多手机 + 线程池并发时防串台）
+# 剪贴板操作锁 / 已同步文本状态锁 / 配置文件读写锁
 clipboard_lock = threading.Lock()
 _text_lock = threading.Lock()
+_config_lock = threading.RLock()
+
+# 程序注入输入后的抑制截止时间（monotonic）：防止残留的注入按键被误判为「电脑介入」
+_injected_input_until = 0.0
+_unicode_fallback_warned = False
 
 # ============== 全局状态 & 同步原语 ==============
 connected_clients = set()
@@ -186,13 +192,14 @@ def parse_args_safe(parser):
 
 
 def load_persisted_prefs():
-    """启动时套用持久化偏好（热键 / 触控板开关）。"""
+    """启动时套用持久化偏好（热键 / 触控板 / 开机自启状态缓存）。"""
     global touchpad_enabled
     cfg = load_catdb_config()
     if not CONFIG.get('hotkey') and cfg.get('hotkey'):
         CONFIG['hotkey'] = str(cfg['hotkey']).strip().lower()
     if 'touchpad_enabled' in cfg:
-        touchpad_enabled = bool(cfg['touchpad_enabled'])
+        touchpad_enabled = _as_bool(cfg['touchpad_enabled'], True)
+    CONFIG['auto_start'] = _as_bool(cfg.get('auto_start', False), False)
     CONFIG['hotkey'] = CONFIG.get('hotkey') or 'f9'
 
 # ============== 端口自动探测 ==============
@@ -200,10 +207,16 @@ def check_port_available(host, port):
     """
     使用原生 socket 检测端口是否可用。
     返回 True 表示端口空闲，False 表示已被占用。
+    Windows 不能设 SO_REUSEADDR（它允许重复绑定到已被占用的端口，导致误判可用）；
+    改用 SO_EXCLUSIVEADDRUSE 独占探测。
     """
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if platform.system() == 'Windows':
+                if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.settimeout(0.1)  # 100ms 超时，快速检测
             s.bind((host, port))
             return True
@@ -223,58 +236,31 @@ def find_available_port(start_port, host='0.0.0.0', max_attempts=PORT_SCAN_ATTEM
             return candidate
     return None
 
+# 网卡探测缓存：状态轮询频繁调用时避免每次枚举网卡（10 秒内复用；换网后最多 10 秒自动更新）
+_IP_CACHE = {'ts': 0.0, 'ip': ''}
+
+
 def get_local_ip():
-    """
-    获取本机局域网 IP。
-    优先使用 netifaces 遍历网卡，失败则回退到 socket 连接外网法，最终兜底 127.0.0.1。
-    """
-    # 1. 优先使用 netifaces 遍历网卡（最可靠，无需外网）。
-    #    先找局域网私网地址（192.168./10./172.16-31.），避免 VPN/虚拟网卡抢在前面
-    def _is_private(ip):
-        try:
-            parts = ip.split('.')
-            if len(parts) != 4:
-                return False
-            a, b = int(parts[0]), int(parts[1])
-            return a == 10 or (a == 192 and b == 168) or (a == 172 and 16 <= b <= 31)
-        except Exception:
-            return False
+    """获取本机局域网 IP（带 10s 缓存）。"""
+    now = time.monotonic()
+    if _IP_CACHE['ip'] and now - _IP_CACHE['ts'] < 10.0:
+        return _IP_CACHE['ip']
+    ip = _detect_local_ip()
+    _IP_CACHE.update(ts=now, ip=ip)
+    return ip
+
+
+def _detect_local_ip():
+    """获取本机最可能被手机访问到的局域网 IP（优先 192.168 > 10 > 172.16-31）。"""
+    ips = _detect_list_ips()
+    if ips and ips[0] != '127.0.0.1':
+        return ips[0]
+    # 兜底：尝试连接外网（仅用于让系统选出默认出口网卡），失败则返回 127.0.0.1
     try:
-        import netifaces
-        candidates = []
-        for iface in netifaces.interfaces():
-            addrs = netifaces.ifaddresses(iface).get(netifaces.AF_INET, [])
-            for addr in addrs:
-                ip = addr.get('addr', '')
-                if ip and not ip.startswith('127.'):
-                    candidates.append(ip)
-        for ip in candidates:
-            if _is_private(ip):
-                return ip
-        if candidates:
-            return candidates[0]
-    except Exception:
-        pass
-    # 2. 回退：socket.gethostbyname_ex
-    try:
-        hostname = socket.gethostname()
-        ips = socket.gethostbyname_ex(hostname)[2]
-        for ip in ips:
-            if ip.startswith('192.168.') or ip.startswith('10.'):
-                return ip
-        for ip in ips:
-            if ip.startswith('172.') and 16 <= int(ip.split('.')[1]) <= 31:
-                return ip
-    except Exception:
-        pass
-    # 3. 最后兜底：尝试连接外网（需要联网），失败则返回 127.0.0.1
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.settimeout(0.5)
-        s.connect(('8.8.8.8', 80))
-        ip = s.getsockname()[0]
-        s.close()
-        return ip
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(0.5)
+            s.connect(('8.8.8.8', 80))
+            return s.getsockname()[0]
     except Exception:
         return '127.0.0.1'
 
@@ -333,34 +319,208 @@ def apply_text_diff(new_txt):
         synced_text = old[:prefix] + add_txt + tail
         update_live_typing(new_txt)
 
+# ============== 文本上屏：Windows 默认 Unicode 直输（全程不碰剪贴板） ==============
+# 旧实现：保存剪贴板文本 → 写入待上屏文本 → Ctrl+V → sleep(0.1) → 还原剪贴板。
+# 问题：
+#   1. Electron/Chromium（豆包桌面端等）读取剪贴板是异步的，固定 100ms 后还原时
+#      目标程序可能还没读到新文本，结果把已经还原的旧剪贴板内容粘贴出来；
+#   2. 只保存/还原纯文本，会把用户原来的图片、文件、富文本剪贴板清空；
+#   3. 每次输入都写剪贴板，会污染 Win+V 剪贴板历史/云同步。
+# 新实现：默认用 SendInput(KEYEVENTF_UNICODE) 直接向当前焦点窗口注入 Unicode 字符，
+# 不读也不写剪贴板，从根上消除竞态；只有非 Windows 或 SendInput 被系统拒绝时才回退到
+# 剪贴板粘贴（延长等待并用剪贴板序列号保护，尽量不覆盖用户期间复制的内容）。
+
+class _TextInjectionError(RuntimeError):
+    pass
+
+
+_windows_input_api = None
+
+
+def text_input_mode():
+    """当前默认文本输入方式（供状态面板/测试使用）。"""
+    return 'unicode' if platform.system() == 'Windows' else 'clipboard'
+
+
+def _mark_injected_input(window=0.12):
+    """标记接下来一小段时间内的按键事件来自程序注入，避免误触发 Smart Rebase。"""
+    global _injected_input_until
+    _injected_input_until = max(_injected_input_until, time.monotonic() + window)
+
+
+def _get_windows_input_api():
+    """懒加载 SendInput 所需 ctypes 结构；只应在 Windows 上调用。"""
+    global _windows_input_api
+    if _windows_input_api is not None:
+        return _windows_input_api
+    import ctypes
+    from ctypes import wintypes as wt
+    ULONG_PTR = ctypes.c_size_t
+
+    class _MOUSEINPUT(ctypes.Structure):
+        _fields_ = [('dx', wt.LONG), ('dy', wt.LONG), ('mouseData', wt.DWORD),
+                    ('dwFlags', wt.DWORD), ('time', wt.DWORD), ('dwExtraInfo', ULONG_PTR)]
+
+    class _KEYBDINPUT(ctypes.Structure):
+        _fields_ = [('wVk', wt.WORD), ('wScan', wt.WORD), ('dwFlags', wt.DWORD),
+                    ('time', wt.DWORD), ('dwExtraInfo', ULONG_PTR)]
+
+    class _HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [('uMsg', wt.DWORD), ('wParamL', wt.WORD), ('wParamH', wt.WORD)]
+
+    class _INPUTUNION(ctypes.Union):
+        # 必须带上最大的 MOUSEINPUT 成员：否则 64 位下 sizeof(INPUT) 会算成 32 而不是 40，
+        # SendInput 会直接返回 0（ERROR_INVALID_PARAMETER）。
+        _fields_ = [('mi', _MOUSEINPUT), ('ki', _KEYBDINPUT), ('hi', _HARDWAREINPUT)]
+
+    class _INPUT(ctypes.Structure):
+        _anonymous_ = ('u',)
+        _fields_ = [('type', wt.DWORD), ('u', _INPUTUNION)]
+
+    user32 = ctypes.WinDLL('user32', use_last_error=True)
+    send_input = user32.SendInput
+    send_input.argtypes = [wt.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+    send_input.restype = wt.UINT
+    _windows_input_api = (_INPUT, _KEYBDINPUT, _INPUTUNION, send_input)
+    return _windows_input_api
+
+
+def _utf16_units(text):
+    """把文本拆成 UTF-16 码元列表（emoji 等补充平面字符自动变成代理对）。"""
+    raw = str(text).encode('utf-16-le', errors='surrogatepass')
+    return [raw[i] | (raw[i + 1] << 8) for i in range(0, len(raw), 2)]
+
+
+def _send_unicode_windows(text):
+    """用 SendInput + KEYEVENTF_UNICODE 直接注入文本，不触碰剪贴板。"""
+    INPUT, KEYBDINPUT, INPUTUNION, send_input = _get_windows_input_api()
+    import ctypes
+    units = _utf16_units(text)
+    if not units:
+        return True
+    KEYEVENTF_KEYUP = 0x0002
+    KEYEVENTF_UNICODE = 0x0004
+    CHUNK = 128  # 每批约 128 个字符，避免单次 INPUT 数组过大或灌满目标消息队列
+    for start in range(0, len(units), CHUNK):
+        chunk = units[start:start + CHUNK]
+        items = []
+        for unit in chunk:
+            for flags in (KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP):
+                items.append(INPUT(type=1, u=INPUTUNION(
+                    ki=KEYBDINPUT(0, unit, flags, 0, 0))))
+        events = (INPUT * len(items))(*items)
+        sent = int(send_input(len(items), events, ctypes.sizeof(INPUT)))
+        if sent != len(items):
+            err = ctypes.get_last_error()
+            raise _TextInjectionError(
+                'SendInput 注入 %d/%d 个事件失败（错误码 %s；目标窗口可能以管理员权限运行）'
+                % (sent, len(items), err))
+        if start + CHUNK < len(units):
+            time.sleep(0.004)
+    return True
+
+
+def _clipboard_has_text_windows():
+    """当前剪贴板是否含有文本格式（用于决定回退粘贴后能否安全还原）。"""
+    try:
+        import ctypes
+        from ctypes import wintypes as wt
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+        user32.IsClipboardFormatAvailable.argtypes = [wt.UINT]
+        user32.IsClipboardFormatAvailable.restype = wt.BOOL
+        return bool(user32.IsClipboardFormatAvailable(13) or   # CF_UNICODETEXT
+                    user32.IsClipboardFormatAvailable(1))      # CF_TEXT
+    except Exception:
+        return False
+
+
+def _clipboard_sequence_windows():
+    try:
+        import ctypes
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+        user32.GetClipboardSequenceNumber.restype = ctypes.c_uint32
+        return int(user32.GetClipboardSequenceNumber())
+    except Exception:
+        return None
+
+
+def _paste_text_via_clipboard(seg, wait=0.3):
+    """兼容回退：剪贴板粘贴一段文本。仅在 Unicode 直输不可用时使用。"""
+    is_win = platform.system() == 'Windows'
+    with clipboard_lock:
+        has_text = _clipboard_has_text_windows() if is_win else True
+        orig = None
+        if has_text:
+            try:
+                orig = pyperclip.paste()
+            except Exception:
+                orig = ''
+        pyperclip.copy(seg)
+        our_seq = _clipboard_sequence_windows() if is_win else None
+        if platform.system() == 'Darwin':
+            pyautogui.hotkey('command', 'v')
+        else:
+            pyautogui.hotkey('ctrl', 'v')
+        time.sleep(wait)
+        # 仅当剪贴板仍是我们写入的内容且原本确有文本时才还原；
+        # 若期间用户复制了别的东西绝不覆盖；若原本是图片/文件则保留本次文本，
+        # 避免用空字符串把用户剪贴板清空（旧实现的另一个隐性数据丢失问题）。
+        if is_win:
+            if has_text and (our_seq is None or _clipboard_sequence_windows() == our_seq):
+                try:
+                    pyperclip.copy(orig if orig is not None else '')
+                except Exception:
+                    pass
+        elif has_text:
+            try:
+                pyperclip.copy(orig if orig is not None else '')
+            except Exception:
+                pass
+
+
+def _warn_unicode_fallback(err):
+    global _unicode_fallback_warned
+    if not _unicode_fallback_warned:
+        _unicode_fallback_warned = True
+        logger.warning('⚠️ Unicode 直输不可用，回退剪贴板粘贴（本次有等待保护；%s）', err)
+    else:
+        logger.debug('Unicode 直输不可用，回退剪贴板粘贴: %s', err)
+
+
 def type_text(text):
     """
-    将文本输入到电脑当前焦点处（文本段走剪贴板粘贴，换行符 \n 映射为回车键）。
-    参数 text: 要输入的文本，可包含换行。
-    返回 None。
+    将文本输入到电脑当前焦点处。
+    Windows 默认走 Unicode 直输（不碰剪贴板）；换行符 \n 映射为回车键。
+    返回 True 表示执行完成。
     """
     global typing_in_progress
-    if not text: return
-    release_alt()  # 输入文字前先释放保持中的 Alt，避免 Alt 与 Ctrl+V 组合造成干扰
+    if not text:
+        return True
+    text = str(text).replace('\r\n', '\n').replace('\r', '\n')
+    release_alt()  # 输入文字前先释放保持中的 Alt，避免组合键干扰
     typing_in_progress = True
     try:
-        # 按换行拆分，段间用回车键衔接，避免剪贴板粘贴 \n 在目标程序中失效
         segments = text.split('\n')
         for i, seg in enumerate(segments):
             if seg:
-                with clipboard_lock:
-                    try: orig = pyperclip.paste()
-                    except: orig = ''
-                    pyperclip.copy(seg)
-                    if platform.system() == 'Darwin': pyautogui.hotkey('command', 'v')
-                    else: pyautogui.hotkey('ctrl', 'v')
-                    time.sleep(0.1)
-                    try: pyperclip.copy(orig)
-                    except: pass
+                if platform.system() == 'Windows':
+                    try:
+                        _mark_injected_input(0.18)
+                        _send_unicode_windows(seg)
+                    except Exception as e:
+                        _warn_unicode_fallback(e)
+                        _mark_injected_input(0.5)
+                        _paste_text_via_clipboard(seg)
+                else:
+                    _mark_injected_input(0.5)
+                    _paste_text_via_clipboard(seg)
             if i < len(segments) - 1:
+                _mark_injected_input(0.1)
                 pyautogui.press('enter')
-                time.sleep(0.05)
-    finally: typing_in_progress = False
+                time.sleep(0.03)
+    finally:
+        typing_in_progress = False
+    return True
 
 def switch_window():
     """
@@ -436,14 +596,17 @@ def execute_shortcut(sc):
                 switch_window()
             elif len(parts) == 1:
                 release_alt()
+                _mark_injected_input(0.08)
                 pyautogui.press(parts[0])
             else:
                 release_alt()
+                _mark_injected_input(0.12)
                 pyautogui.hotkey(*parts)
         elif stype == 'action':
             release_alt()
             action = sc.get('action')
             if action == 'enter':
+                _mark_injected_input(0.08)
                 pyautogui.press('enter')
             elif action == 'clear':
                 reset_synced_text()
@@ -536,6 +699,7 @@ def send_backspaces(count):
     release_alt()  # 回退输入前先释放保持中的 Alt，避免干扰组合键
     typing_in_progress = True
     try:
+        _mark_injected_input(0.04 * count + 0.1)
         for i in range(count):
             pyautogui.press('backspace')
             if i < count - 1: time.sleep(0.04)
@@ -582,8 +746,14 @@ def _set_image_clipboard(img):
     header = struct.pack('<LiiHHIIiiII', 40, w, h, 1, 32, 0, len(raw), 0, 0, 0, 0)
     size = len(header) + len(raw)
 
-    if not user32.OpenClipboard(None):
-        raise OSError('OpenClipboard 失败')
+    opened = False
+    for _ in range(25):  # 剪贴板可能被其它程序短暂占用，重试最多约 0.25s
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.01)
+    if not opened:
+        raise OSError('OpenClipboard 失败（剪贴板正被其它程序占用）')
     try:
         user32.EmptyClipboard()
         h_mem = kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size)
@@ -619,6 +789,7 @@ def paste_image_to_computer(image_bytes, do_paste=True):
         if do_paste and platform.system() == 'Windows':
             typing_in_progress = True
             try:
+                _mark_injected_input(0.2)
                 pyautogui.hotkey('ctrl', 'v')
                 time.sleep(0.05)
             finally:
@@ -655,13 +826,14 @@ def get_auth_token():
     global AUTH_TOKEN
     if AUTH_TOKEN:
         return AUTH_TOKEN
-    cfg = load_catdb_config()
-    tok = str(cfg.get('auth_token') or '').strip()
-    if not tok:
-        tok = secrets.token_urlsafe(18)
-        cfg['auth_token'] = tok
-        save_catdb_config(cfg)
-        logger.info('🔑 已生成连接码（保存在配置中，重启不变）')
+    with _config_lock:
+        cfg = load_catdb_config()
+        tok = str(cfg.get('auth_token') or '').strip()
+        if not tok:
+            tok = secrets.token_urlsafe(18)
+            cfg['auth_token'] = tok
+            save_catdb_config(cfg)
+            logger.info('🔑 已生成连接码（保存在配置中，重启不变）')
     AUTH_TOKEN = tok
     return tok
 
@@ -686,12 +858,107 @@ def safe_host(raw):
 
 
 def is_loopback_request(req):
-    """HTTP 控制接口只允许本机访问（桌面 GUI / 本地排障）。"""
-    remote = str(req.remote or '')
+    """HTTP 请求是否来自本机回环地址（桌面 GUI / 本地排障）。"""
+    remote = str(getattr(req, 'remote', '') or '')
     try:
         return ipaddress.ip_address(remote).is_loopback
     except ValueError:
         return remote.startswith('127.') or remote == '::1'
+
+
+def _headers_dict(req):
+    h = getattr(req, 'headers', None)
+    return h if h is not None else {}
+
+
+def _is_loopback_hostname(host):
+    h = str(host or '').strip().lower().strip('[]')
+    if h == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def is_loopback_host_header(raw_host):
+    """校验 Host 头是否是回环主机（防 DNS Rebinding 把外部域名解析到 127.0.0.1）。"""
+    host = str(raw_host or '').strip()
+    if not host:
+        return True  # HTTP/1.0 或测试桩
+    if host.startswith('['):
+        hostname = host[1:].split(']', 1)[0]
+    elif host.count(':') == 1:
+        hostname = host.rsplit(':', 1)[0]
+    else:
+        hostname = host
+    return _is_loopback_hostname(hostname)
+
+
+def is_local_page_request(req):
+    """本机展示页（二维码/连接页）访问校验：回环来源 + 回环 Host。
+
+    这两页由桌面窗口（pywebview 的 file:// 页面）或本机浏览器打开；file:// 页
+    加载 http://127.0.0.1 的图片时 Sec-Fetch-Site 可能是 cross-site，因此这里
+    不像控制 API 那样要求同源头，但仍拒绝局域网来源与非回环 Host。
+    """
+    if not is_loopback_request(req):
+        return False
+    headers = _headers_dict(req)
+    host = headers.get('Host') or headers.get('host') or ''
+    return (not host) or is_loopback_host_header(host)
+
+
+def is_trusted_local_request(req):
+    """本机控制面请求防护：回环来源 + 回环 Host + 同源 Origin + 同源 Sec-Fetch-Site。
+
+    仅判断 remote==127.0.0.1 不够：恶意网页可以用 no-cors POST 打本机端口（CSRF），
+    或通过 DNS Rebinding 把自己的域名指向 127.0.0.1。这里一并校验 Host / Origin /
+    Sec-Fetch-Site，阻断浏览器侧跨站请求；无这些头的本机脚本/curl 仍可使用。
+    """
+    if not is_loopback_request(req):
+        return False
+    headers = _headers_dict(req)
+    host = headers.get('Host') or headers.get('host') or ''
+    if host and not is_loopback_host_header(host):
+        return False
+    origin = headers.get('Origin') or headers.get('origin') or ''
+    if origin:
+        try:
+            u = urlsplit(origin)
+            if u.scheme not in ('http', 'https') or not _is_loopback_hostname(u.hostname):
+                return False
+            if u.port is not None and u.port != int(CONFIG.get('port', FIREWALL_PORT_LO)):
+                return False
+        except Exception:
+            return False
+    sfs = headers.get('Sec-Fetch-Site') or headers.get('sec-fetch-site') or ''
+    if sfs and str(sfs).strip().lower() not in ('same-origin', 'none'):
+        return False
+    return True
+
+
+def _as_bool(value, default=False):
+    """宽容但确定的布尔转换：避免字符串 'false' 被 bool() 当成 True。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s in ('1', 'true', 'yes', 'on'):
+            return True
+        if s in ('0', 'false', 'no', 'off', ''):
+            return False
+    return bool(default)
+
+
+ALLOWED_HOTKEYS = {'f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 'f9', 'f10', 'f11', 'f12',
+                   'insert', 'home', 'end', 'delete', 'backspace', 'enter'}
+
+
+def validate_hotkey(hotkey):
+    return str(hotkey or '').strip().lower() in ALLOWED_HOTKEYS
 
 
 async def handle_websocket(req):
@@ -736,10 +1003,7 @@ async def handle_websocket(req):
                 # type_text / send_backspaces 内含 time.sleep，必须放线程池
                 await loop.run_in_executor(None, apply_text_diff, new_txt)
             elif dtype == 'reset':
-                with _text_lock:
-                    synced_text = ""
-                    pending_strip_punctuation = True
-                clear_live_typing()
+                clear_synced_text_state()
                 logger.info('🔄 重置')
             elif dtype == 'shortcut':
                 ok = await loop.run_in_executor(None, execute_shortcut, data.get('sc') or {})
@@ -753,7 +1017,7 @@ async def handle_websocket(req):
                 else:
                     await loop.run_in_executor(None, handle_touch, data)
             elif dtype == 'touchpad_toggle':
-                touchpad_enabled = bool(data.get('enabled', True))
+                touchpad_enabled = _as_bool(data.get('enabled', True), True)
                 logger.info('触控板模式: %s', '开启' if touchpad_enabled else '关闭')
             elif dtype == 'image':
                 import base64
@@ -788,28 +1052,31 @@ def update_live_typing(txt):
     """手机端输入实时预览 + 写入运行日志：
     - 新会话开始时在日志中落一条「正在输入」（记录开始时间）
     - 会话期间实时更新该条内容（日志内刷新，不额外弹徽标）
-    - 结束（clear_live_typing）时固化为「输入完成 起→止：内容」，关闭客户端才消失"""
-    global live_typing_text, live_typing_ts, _live_entry, _live_start_ts
+    - 结束（clear_live_typing）时固化为「输入完成 起→止：内容」，关闭客户端才消失
+    每次更新递增 LOG_VERSION，桌面端据此刷新同一条日志（条数不变也能刷新）。"""
+    global live_typing_text, live_typing_ts, _live_entry, _live_start_ts, LOG_VERSION
     txt = txt or ''
     now = time.time()
-    if txt and _live_entry is None:
-        # 新输入会话：写入日志（带开始时间戳）
-        _live_start_ts = now
-        entry = {'time': time.strftime('%H:%M:%S'), 'level': 'info',
-                 'msg': f'📱 正在输入：{txt}', '_live': True, '_start_ts': now}
-        with LOG_BUFFER_LOCK:
+    with LOG_BUFFER_LOCK:
+        if txt and _live_entry is None:
+            _live_start_ts = now
+            entry = {'time': time.strftime('%H:%M:%S'), 'level': 'info',
+                     'msg': f'📱 正在输入：{txt}', '_live': True, '_start_ts': now}
             LOG_BUFFER.append(entry)
-        _live_entry = entry
-    elif txt and _live_entry is not None:
-        # 会话中：实时更新该条日志的内容（保留开始时间）
-        _live_entry['msg'] = f'📱 正在输入：{txt}'
+            _live_entry = entry
+            LOG_VERSION += 1
+        elif txt and _live_entry is not None:
+            new_msg = f'📱 正在输入：{txt}'
+            if _live_entry.get('msg') != new_msg:
+                _live_entry['msg'] = new_msg
+                LOG_VERSION += 1
     live_typing_text = txt
     live_typing_ts = now
 
 
 def clear_live_typing():
     """结束当前输入会话：把日志中的「正在输入」固化为含起止时间与内容的完成记录"""
-    global live_typing_text, live_typing_ts, _live_entry, _live_start_ts
+    global live_typing_text, live_typing_ts, _live_entry, _live_start_ts, LOG_VERSION
     entry = _live_entry
     if entry is not None:
         start = time.strftime('%H:%M:%S', time.localtime(entry.get('_start_ts') or time.time()))
@@ -827,10 +1094,21 @@ def clear_live_typing():
                     entry['msg'] = f'📱 输入完成 {start}→{end}{dur}'
                 entry.pop('_live', None)
                 entry.pop('_start_ts', None)
+                LOG_VERSION += 1
     _live_entry = None
     _live_start_ts = 0.0
     live_typing_text = ''
     live_typing_ts = 0.0
+
+
+def clear_synced_text_state():
+    """彻底清空当前同步上下文（手机清空 / 电脑清屏热键共用）。"""
+    global synced_text, rebase_triggered, pending_strip_punctuation
+    with _text_lock:
+        synced_text = ""
+        rebase_triggered = False
+        pending_strip_punctuation = True
+    clear_live_typing()
 
 def reset_synced_text():
     global synced_text, rebase_triggered, pending_strip_punctuation
@@ -860,6 +1138,10 @@ def _process_input_events():
         kind = INPUT_EVENT_QUEUE.get()
         try:
             if kind == 'clear':
+                # 电脑按清屏热键：先清空服务端上下文（即使当前没有手机连接也不会留下陈旧状态），
+                # 再让手机端丢弃输入框内容且不回传旧文本。
+                clear_synced_text_state()
+                logger.info('🧹 电脑端清屏热键触发')
                 if main_loop:
                     asyncio.run_coroutine_threadsafe(broadcast_clear_with_blur(), main_loop)
             elif kind == 'rebase':
@@ -868,6 +1150,9 @@ def _process_input_events():
                 if not _text_lock.acquire(blocking=False):
                     continue
                 _text_lock.release()
+                if time.monotonic() < _injected_input_until:
+                    # SendInput 投递的按键在函数返回后可能才被键盘钩子消费，短暂抑制避免误判
+                    continue
                 if get_detect_keyboard_enabled():
                     reset_synced_text()
         except Exception as e:
@@ -955,7 +1240,12 @@ def setup_hotkey():
     except Exception as e:
         logger.warning('⚠️  热键需安装 pynput: %s', e)
 
+_QR_CACHE = {}
+
 def _make_qr_png(url):
+    cached = _QR_CACHE.get(url)
+    if cached is not None:
+        return cached
     import qrcode
     from io import BytesIO
     qr = qrcode.QRCode(version=1, box_size=10, border=4)
@@ -963,11 +1253,18 @@ def _make_qr_png(url):
     qr.make(fit=True)
     buf = BytesIO()
     qr.make_image(fill_color='black', back_color='white').save(buf, format='PNG')
-    return buf.getvalue()
+    data = buf.getvalue()
+    if len(_QR_CACHE) >= 8:
+        _QR_CACHE.clear()
+    _QR_CACHE[url] = data
+    return data
 
 
 async def handle_qr(req):
-    """二维码 PNG（桌面 GUI 内嵌用）。URL 由服务端生成，自动带连接码。"""
+    """二维码 PNG（桌面 GUI 内嵌用）。URL 由服务端生成，自动带连接码。
+    二维码里含连接码，只允许本机回环访问，避免局域网设备直接取走连接码。"""
+    if not is_local_page_request(req):
+        return web.Response(text='仅允许本机访问', status=403)
     try:
         ip = safe_host(req.query.get('ip')) or get_local_ip()
         url = mobile_url(ip, CONFIG.get('port', FIREWALL_PORT_LO))
@@ -975,11 +1272,14 @@ async def handle_qr(req):
                             headers={'Cache-Control': 'no-store'})
     except Exception as e:
         logger.warning('二维码生成失败: %s', e)
-        return web.Response(text='QR generation failed: %s' % e, status=500)
+        return web.Response(text='QR generation failed', status=500)
 
 
 async def handle_connect_page(req):
-    """连接引导页（托盘「显示二维码」打开）：二维码 + 完整地址 + 连接码 + 一键复制 + 排障。"""
+    """连接引导页（托盘「显示二维码」打开）：二维码 + 完整地址 + 连接码 + 一键复制 + 排障。
+    页面含连接码，仅本机回环可访问；手机端只应拿到带码地址本身。"""
+    if not is_local_page_request(req):
+        return web.Response(text='仅允许本机访问', status=403)
     ip = safe_host(req.query.get('ip')) or get_local_ip()
     url = mobile_url(ip, CONFIG.get('port', FIREWALL_PORT_LO))
     token = get_auth_token()
@@ -1060,10 +1360,12 @@ async def handle_manifest(req):
 import collections
 LOG_BUFFER = collections.deque(maxlen=400)
 LOG_BUFFER_LOCK = threading.Lock()
+LOG_VERSION = 0  # 每条日志新增/原地更新/清空都会递增，桌面端据此增量刷新
 
 class _RingBufferHandler(logging.Handler):
     """把 INFO/WARN/ERROR 写入内存环，GUI 通过 API 轮询读取"""
     def emit(self, record):
+        global LOG_VERSION
         try:
             msg = self.format(record)
             lvl = record.levelname
@@ -1072,6 +1374,7 @@ class _RingBufferHandler(logging.Handler):
             tag = {'INFO': 'info', 'WARNING': 'warn', 'ERROR': 'error', 'DEBUG': 'info'}.get(lvl, 'info')
             with LOG_BUFFER_LOCK:
                 LOG_BUFFER.append({'time': time.strftime('%H:%M:%S'), 'level': tag, 'msg': msg})
+                LOG_VERSION += 1
         except Exception:
             pass
 
@@ -1087,11 +1390,18 @@ _ring_handler = _install_ring_handler()
 # ============== 共享辅助（WebviewAPI 与 HTTP JSON API 共用） ==============
 def read_log_buffer():
     with LOG_BUFFER_LOCK:
-        return list(LOG_BUFFER)
+        return [dict(x) for x in LOG_BUFFER]
+
+def get_logs_payload():
+    """线程安全地返回日志副本与版本号（WebviewAPI 与 HTTP API 共用）。"""
+    with LOG_BUFFER_LOCK:
+        return {'success': True, 'logs': [dict(x) for x in LOG_BUFFER], 'version': LOG_VERSION}
 
 def clear_log_buffer():
+    global LOG_VERSION
     with LOG_BUFFER_LOCK:
         LOG_BUFFER.clear()
+        LOG_VERSION += 1
 
 def _is_private_ip(ip):
     """是否局域网私网地址（192.168.* / 10.* / 172.16-31.*），用于排序优选"""
@@ -1104,7 +1414,41 @@ def _is_private_ip(ip):
     except Exception:
         return False
 
+_IPS_CACHE = {'ts': 0.0, 'ips': []}
+
+
 def list_ips():
+    now = time.monotonic()
+    if _IPS_CACHE['ips'] and now - _IPS_CACHE['ts'] < 10.0:
+        return list(_IPS_CACHE['ips'])
+    ips = _detect_list_ips()
+    _IPS_CACHE.update(ts=now, ips=list(ips))
+    return ips
+
+
+def _ip_priority(ip):
+    """手机连接地址优先级：真实家庭/办公 LAN（192.168 / 10）优先于常见 VPN/虚拟网卡网段（172.16-31）。"""
+    try:
+        parts = ip.split('.')
+        if len(parts) != 4:
+            return 8
+        a, b = int(parts[0]), int(parts[1])
+    except Exception:
+        return 8
+    if a == 169 and b == 254:
+        return 7  # APIPA 自动私有地址，通常不可达
+    if a == 192 and b == 168:
+        return 0
+    if a == 10:
+        return 1
+    if a == 172 and 16 <= b <= 31:
+        return 2
+    if _is_private_ip(ip):
+        return 3
+    return 4
+
+
+def _detect_list_ips():
     ips = []
     try:
         import netifaces
@@ -1119,10 +1463,11 @@ def list_ips():
             ips = [ip for ip in socket.gethostbyname_ex(hostname)[2] if not ip.startswith('127.')]
         except Exception:
             ips = []
-    # 去重 + 私网地址排前（避免 VPN/虚拟网卡抢在前面导致手机连不上）
+    # 去重 + 按可达性排序：192.168.* > 10.* > 172.16-31.* > 其它
+    # （旧排序按字符串，172.28.* 会排在 192.168.* 前面，桌面默认二维码指向不可达的虚拟网卡）
     seen = set()
     dedup = [ip for ip in ips if not (ip in seen or seen.add(ip))]
-    dedup.sort(key=lambda ip: (0 if _is_private_ip(ip) else 1, ip))
+    dedup.sort(key=lambda ip: (_ip_priority(ip), ip))
     if not dedup:
         dedup = ['127.0.0.1']
     return dedup
@@ -1149,14 +1494,36 @@ def load_catdb_config():
         return {}
 
 def save_catdb_config(cfg):
+    """原子写入配置：先写临时文件再 os.replace，避免断电/被杀时留下半截 JSON。"""
+    tmp_path = None
     try:
         path = os.path.join(catdb_config_dir(), 'config.json')
-        with open(path, 'w', encoding='utf-8') as f:
+        tmp_path = path + '.tmp'
+        with open(tmp_path, 'w', encoding='utf-8') as f:
             json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
         return True
     except Exception as e:
         logger.error('保存配置失败: %s', e)
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         return False
+
+def update_catdb_config(**updates):
+    """加锁读改写配置：多线程同时切换开关/主题时不会互相覆盖丢键。"""
+    with _config_lock:
+        cfg = load_catdb_config()
+        cfg.update(updates)
+        save_catdb_config(cfg)
+        return cfg
 
 def registry_set_autostart(enable):
     """Windows 开机自启（HKCU Run）。非 Windows 直接忽略"""
@@ -1192,8 +1559,10 @@ def init_file_logging():
     if _FILE_HANDLER is not None:
         return
     try:
+        from logging.handlers import RotatingFileHandler
         path = os.path.join(catdb_config_dir(), 'catdb.log')
-        h = logging.FileHandler(path, encoding='utf-8')
+        # 轮转日志：单文件 2MB × 3 个备份，长期运行不再无限增长
+        h = RotatingFileHandler(path, maxBytes=2 * 1024 * 1024, backupCount=3, encoding='utf-8')
         h.setFormatter(logging.Formatter('%(asctime)s [%(levelname)s] %(message)s'))
         h.setLevel(logging.INFO)
         logger.addHandler(h)
@@ -1212,9 +1581,10 @@ def build_status_payload():
         'ips': list_ips(),
         'touchpad_enabled': bool(touchpad_enabled),
         'hotkey': CONFIG.get('hotkey') or 'f9',
-        'auto_start': bool(load_catdb_config().get('auto_start', False)),
+        'auto_start': bool(CONFIG.get('auto_start', False)),
         'service_name': 'CatDB (_catdb._tcp.local.)',
         'version': __version__,
+        'input_mode': text_input_mode(),
         'live_typing': live_typing_text,
         'live_typing_ts': live_typing_ts,
         # v2.3.0 新增：连接码 / 带码地址 / 在线设备数 / 端口范围（易排障）
@@ -1241,30 +1611,38 @@ def _forbidden():
     return _json({'success': False, 'error': '仅允许本机访问控制接口'}, 403)
 
 async def handle_api_status(req):
-    if not is_loopback_request(req):
+    if not is_trusted_local_request(req):
         return _forbidden()
     return _json(build_status_payload())
 
 
 async def handle_api_logs(req):
-    if not is_loopback_request(req):
+    if not is_trusted_local_request(req):
         return _forbidden()
-    return _json({'success': True, 'logs': read_log_buffer()})
+    return _json(get_logs_payload())
 
 
 async def handle_api_cors(req):
-    if not is_loopback_request(req):
+    if not is_trusted_local_request(req):
         return _forbidden()
     return web.Response(status=204, headers=LOCAL_ONLY_HEADERS)
 
 async def handle_api_action(req):
     """统一动作入口：{action: start|stop|touchpad|autostart|hotkey|clear_logs, ...}"""
-    if not is_loopback_request(req):
+    global touchpad_enabled
+    if not is_trusted_local_request(req):
         return _forbidden()
+    headers = _headers_dict(req)
+    ctype = str(headers.get('Content-Type') or headers.get('content-type') or '').split(';')[0].strip().lower()
+    if ctype != 'application/json':
+        # 强制 JSON Content-Type：浏览器跨站表单/文本请求无法不经预检直接触发动作
+        return _json({'success': False, 'error': 'Content-Type must be application/json'}, 415)
     try:
         body = await req.json()
     except Exception:
         return _json({'success': False, 'error': 'invalid json'}, 400)
+    if not isinstance(body, dict):
+        return _json({'success': False, 'error': 'invalid body'}, 400)
     action = body.get('action')
     if action == 'start':
         ok, port = start_service_now()
@@ -1273,23 +1651,23 @@ async def handle_api_action(req):
         stop_service_now()
         return _json({'success': True, **build_status_payload()})
     if action == 'touchpad':
-        global touchpad_enabled
-        touchpad_enabled = bool(body.get('enabled', True))
-        cfg = load_catdb_config(); cfg['touchpad_enabled'] = touchpad_enabled; save_catdb_config(cfg)
+        touchpad_enabled = _as_bool(body.get('enabled', True), True)
+        update_catdb_config(touchpad_enabled=touchpad_enabled)
         logger.info('触控板模式: %s', '开启' if touchpad_enabled else '关闭')
         return _json({'success': True, 'touchpad_enabled': touchpad_enabled})
     if action == 'autostart':
-        enabled = bool(body.get('enabled', False))
-        cfg = load_catdb_config(); cfg['auto_start'] = enabled; save_catdb_config(cfg)
+        enabled = _as_bool(body.get('enabled', False), False)
+        update_catdb_config(auto_start=enabled)
+        CONFIG['auto_start'] = enabled
         registry_set_autostart(enabled)
         logger.info('开机自启：%s', '开启' if enabled else '关闭')
         return _json({'success': True, 'enabled': enabled})
     if action == 'hotkey':
         hk = str(body.get('hotkey', '')).strip().lower()
-        if not hk:
-            return _json({'success': False, 'error': 'hotkey empty'}, 400)
+        if not validate_hotkey(hk):
+            return _json({'success': False, 'error': 'hotkey not allowed'}, 400)
         CONFIG['hotkey'] = hk
-        cfg = load_catdb_config(); cfg['hotkey'] = hk; save_catdb_config(cfg)
+        update_catdb_config(hotkey=hk)
         if service_is_running():
             setup_hotkey()  # 运行中立即重建监听；未运行时下次启动自动生效
         logger.info('清屏快捷键已设置为: [%s]', hk)
@@ -1750,7 +2128,7 @@ class WebviewAPI:
         return build_status_payload()
 
     def get_auto_start(self):
-        return {"success": True, "enabled": bool(load_catdb_config().get('auto_start', False))}
+        return {"success": True, "enabled": bool(CONFIG.get('auto_start', False))}
 
     def get_autostart_status(self):
         return self.get_auto_start()
@@ -1760,12 +2138,12 @@ class WebviewAPI:
 
     def set_auto_start(self, enabled):
         try:
-            cfg = load_catdb_config()
-            cfg['auto_start'] = bool(enabled)
-            save_catdb_config(cfg)
-            registry_set_autostart(bool(enabled))
+            enabled = _as_bool(enabled, False)
+            update_catdb_config(auto_start=enabled)
+            CONFIG['auto_start'] = enabled
+            registry_set_autostart(enabled)
             logger.info('开机自启：%s', '开启' if enabled else '关闭')
-            return {"success": True, "enabled": bool(enabled)}
+            return {"success": True, "enabled": enabled}
         except Exception as e:
             logger.error('设置开机自启失败: %s', e)
             return {"success": False, "error": str(e)}
@@ -1781,12 +2159,10 @@ class WebviewAPI:
 
     def set_hotkey(self, hotkey):
         hk = str(hotkey or '').strip().lower()
-        if not hk:
-            return {"success": False, "error": "快捷键不能为空"}
+        if not validate_hotkey(hk):
+            return {"success": False, "error": "快捷键不在允许列表内"}
         CONFIG['hotkey'] = hk
-        cfg = load_catdb_config()
-        cfg['hotkey'] = hk
-        save_catdb_config(cfg)
+        update_catdb_config(hotkey=hk)
         if service_is_running():
             setup_hotkey()  # 运行中立即重建监听；未运行时下次启动自动生效
         logger.info('清屏快捷键已设置为: [%s]', hk)
@@ -1794,10 +2170,8 @@ class WebviewAPI:
 
     def toggle_touchpad(self, enabled):
         global touchpad_enabled
-        touchpad_enabled = bool(enabled)
-        cfg = load_catdb_config()
-        cfg['touchpad_enabled'] = touchpad_enabled
-        save_catdb_config(cfg)
+        touchpad_enabled = _as_bool(enabled, True)
+        update_catdb_config(touchpad_enabled=touchpad_enabled)
         logger.info('触控板模式: %s', '开启' if touchpad_enabled else '关闭')
         return {"success": True, "touchpad_enabled": touchpad_enabled}
 
@@ -1809,9 +2183,7 @@ class WebviewAPI:
         theme = str(theme or '').strip().lower()
         if theme not in ('light', 'dark'):
             return {"success": False, "error": "theme must be light/dark"}
-        cfg = load_catdb_config()
-        cfg['desktop_theme'] = theme
-        save_catdb_config(cfg)
+        update_catdb_config(desktop_theme=theme)
         logger.info('桌面主题：%s', '深色' if theme == 'dark' else '浅色')
         return {"success": True, "theme": theme}
 
@@ -1841,7 +2213,7 @@ class WebviewAPI:
         return {"success": True}
 
     def get_recent_logs(self):
-        return {"success": True, "logs": read_log_buffer()}
+        return get_logs_payload()
 
     def clear_logs(self):
         clear_log_buffer()

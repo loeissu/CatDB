@@ -1,5 +1,33 @@
 # Changelog
 
+## [2.4.0] - 2026-12-22
+
+### Fixed（核心：旧剪贴板被提前粘出）
+- **豆包等 Electron/Chromium 应用里同步文字时，先粘出电脑旧剪贴板内容**：
+  - 根因：`type_text()` 用「保存剪贴板 → 写入待上屏文字 → Ctrl+V → `sleep(0.1)` → 还原剪贴板」；Electron/Chromium 异步读取剪贴板，100ms 后还原时目标程序可能读到已经还原的旧内容；且只保存纯文本，会破坏图片/文件剪贴板。
+  - 修复：Windows 默认改用 Win32 `SendInput(KEYEVENTF_UNICODE)` 直接向焦点窗口注入 Unicode（支持中文、换行、emoji），**全程不读也不写剪贴板**；仅当非 Windows 或 SendInput 被系统拒绝时才回退剪贴板粘贴（等待 0.3s + `GetClipboardSequenceNumber` 保护：期间用户复制了新内容绝不覆盖；原本不是文本则保留本次文本，不清空图片/文件剪贴板）。
+  - 增加注入事件时间戳抑制，避免 SendInput 投递的按键在函数返回后才被键盘钩子消费，误触发 Smart Rebase。
+- **手机输入法组合态（拼音候选/语音中间态）提前同步**：监听 `compositionstart/compositionend`，组合期间不发送 diff，确认后再按发送延迟同步。
+- **电脑端清空（F9 或远程清空）把手机待发旧文字又打回电脑**：`performClear(flush)` 区分主动清空与远程清空；远程清屏只丢弃不回传；服务端收到清屏热键立即重置同步上下文（即使没有手机在线也不会留下陈旧状态）。
+- **重连后首段输入可能丢失**：WebSocket `onopen` 自动补发断线期间输入框里尚未同步的内容；`ws.send` 异常被隔离。
+- **桌面端实时输入日志不刷新**：新增 `LOG_VERSION`，日志原地更新（条数不变）时桌面端也能刷新对应行；API 返回日志副本，避免线程竞争。
+- **桌面端二维码每秒重载**：移除每 5s/每次轮询强制刷新 `img.src`，只在 IP/端口/连接码变化时重新请求，并在加载失败时 2 秒后重试一次。
+- **桌面端清屏热键下拉框每秒被重置**：弹窗打开期间轮询不再改写 `hkSelect`；已聚焦的开关也不被轮询覆盖。
+- **端口探测在 Windows 可能误判空闲**：`check_port_available()` 不再在 Windows 设置 `SO_REUSEADDR`，改用 `SO_EXCLUSIVEADDRUSE`。
+- **桌面默认二维码指向虚拟网卡 IP**：地址排序由字符串排序改为可达性优先级（192.168.* > 10.* > 172.16-31.* > 其它），本机 172.28.*（WSL/VPN）不再排在 192.168.* 前面；`get_local_ip()` 与右侧 IP 列表共用同一优先级。
+- **桌面中部扫码区溢出裁切**：默认窗口/最小窗口下二维码 + 地址栏过高，`justify-content:center` 溢出会裁掉顶部且被日志栏遮住；二维码缩至 232px、地址栏紧凑化，改用 `margin:auto` 居中（溢出时从顶部滚动），地址不再截断。
+- **日志无限增长**：`catdb.log` 改为 `RotatingFileHandler`（2MB × 3 份）。
+- **配置写入非原子 / 并发丢键**：`save_catdb_config()` 改为临时文件 + `os.replace` 原子写入；新增加锁的 `update_catdb_config()`；`auto_start` 状态缓存到内存，桌面轮询不再每秒读盘。
+- **`/connect`、`/qr` 在局域网暴露连接码**：两页仅允许本机回环 + 回环 Host 访问；`/api/*` 增加 Host/Origin/Sec-Fetch-Site 校验并强制 `Content-Type: application/json`，阻断跨站 POST 与 DNS Rebinding。
+- **热键参数未校验 / 字符串布尔值误判**：热键改为允许列表校验；`enabled: "false"` 不再被 `bool()` 当成 True。
+- **图片发送结果被忽略**：手机端处理 `image_result` 回执，成功/失败按真实结果提示；`OpenClipboard` 增加最长 0.25s 重试。
+
+### Changed（界面与性能）
+- 桌面端状态面板新增「输入方式」标识（Windows 显示「安全直输 · 不占用剪贴板」）。
+- 桌面端状态轮询 1s → 1.5s，引入状态签名去重、IP 标签去重、窗口最小化时暂停轮询（可见时立刻刷新），避免无意义 DOM 重排与重复网卡枚举。
+- 本机 IP / 地址列表增加 10 秒缓存；二维码 PNG 按 URL 缓存。
+- 测试总数 35 → 53，新增 Unicode 直输不碰剪贴板、剪贴板回退保护、Win32 INPUT 结构体大小、安全校验、配置原子写、日志版本、前端性能与清空回归等用例。
+
 ## [2.3.1] - 2026-11-08
 
 ### Fixed
