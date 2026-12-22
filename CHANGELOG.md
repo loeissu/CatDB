@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.5.0] - 2026-12-22
+
+### Changed（Material 3 调研后重构）
+- **配色全部改由官方 Material Color Utilities 生成**：
+  - 使用 `@material/material-color-utilities@0.4.0` 的 `SchemeTonalSpot` + `MaterialDynamicColors`（基于 HCT 色彩空间），从 4 个种子色生成完整 37 个 M3 颜色角色：远山蓝 `#00658F`（默认）、鸢尾紫 `#6750A4`、青岚绿 `#2E6C4E`、山茶 `#985061`；每套色均输出浅色 / 深色两套 token。
+  - 移除上一版手写暖橙近似色；严格按 M3 角色语义使用颜色（primary 主操作、secondary-container 次操作/选中、tertiary-container 特殊强调、surface-container-* 建构音阶层级、outline-variant 画卡片/分割线、inverse-surface 做地址栏/提示条）。停止服务不再误用 error 色。
+  - 桌面端菜单与手机端设置新增 4 个 M3 Filter chips 主题颜色切换；所有文字/背景组合对比度经脚本核验 ≥4.5:1（最低 4.99）。
+- **桌面端改为 M3 Supporting pane 规范布局**：
+  - Small Top App Bar 64dp；Expanded 断点下主窗格（Elevated card，surface-container-low + elevation 1 + 12dp 圆角）与右侧固定 **360dp** 辅助窗格（Outlined card）；日志为 Outlined card，可拖拽/收起。
+  - 所有组件按 M3 尺寸重做：Filled/Tonal/Outlined/Text Button 40dp、IconButton 40dp（24dp 图标）、Assist/Filter chips 32dp（8dp 圆角）、Switch 52×32、Menu 4dp 圆角 + 48dp item、Dialog 28dp 圆角 + surface-container-high、Snackbar inverse-surface + 4dp 圆角、状态层 8%/12%。
+  - 新增 `< 840px` 响应式：辅助窗格移到主窗格下方并可滚动。
+- **手机端按 M3 Compact 规范重做**：
+  - Top App Bar 64dp；设置/清空为 Filled tonal / Outlined button；输入区为 Elevated card（12dp 圆角 + elevation 1）；FAB 56dp + 16dp 圆角 + primary-container/tertiary-container；底部快捷键栏使用 32dp Assist chips + 40dp Filled tonal 加号按钮。
+  - 设置/帮助/快捷键编辑改为 Modal bottom sheet（顶部 28dp 圆角、拖拽手柄 32×4、最大宽 640dp）。
+  - 设置表单改为 M3 控件：发送延迟、自动清空使用 **M3 Slider**（16dp 轨道、20dp handle、16dp 圆角、常显 value chip，实时更新轨道比例与本地存储）；检测电脑键盘由原生 checkbox 改为 **M3 Switch**；电脑地址/主题/快捷键字段使用 Filled text field（56dp 高、顶部 4dp 圆角、底部指示线，聚焦 2px primary）。
+  - 品牌图标/猫猫吉祥物使用 M3 color roles 随主题与配色自动换色；新增蓝猫 SVG 应用图标并重新生成多尺寸 `cat_icon.ico`。
+  - 新增提前应用主题/配色脚本，消除首屏闪色；`theme-color`/manifest 颜色随实际 `--md-surface` 同步。
+- 连接引导页 `/connect` 同步使用 MCU 蓝色方案并支持 `prefers-color-scheme: dark`。
+- 测试新增 M3 结构回归断言（官方 MCU 生成标记、4 套配色、360dp 辅助窗格、40dp 按钮、32dp chip、56dp FAB、Slider/Switch 替换原生控件等）；55 条测试全部通过。
+
 ## [2.4.0] - 2026-12-22
 
 ### Fixed（核心：旧剪贴板被提前粘出）

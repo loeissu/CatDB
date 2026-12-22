@@ -15,6 +15,7 @@
 - **不拖慢系统鼠标**（v2.3.1 起）：左键监测用 `GetAsyncKeyState` 轮询，不安装 `WH_MOUSE_LL` 全局低级鼠标钩子；输入回调只投递事件、不做任何阻塞操作。
 - **触控板 / 快捷键 / 图片**：手机可当无线触控板、发送自定义快捷键、把照片直接粘贴到电脑光标处。
 - **桌面常驻**：系统托盘、关闭最小化到托盘、开机自启、深浅色主题、运行日志、防火墙一键放行。
+- **Material 3 设计**（v2.5.0 起）：配色由 Google 官方 `material-color-utilities`（HCT `SchemeTonalSpot`）生成，4 套种子色（远山蓝/鸢尾紫/青岚绿/山茶）× 明暗主题；桌面端采用 M3 Supporting pane（主窗格 + 360dp 辅助窗格），手机端采用 Compact 布局 + Modal bottom sheet + Filled text field / Slider / Switch / FAB / Assist chips。
 - **连接码鉴权**：首次启动自动生成连接码，二维码与地址自带连接码，手机无感连接；未授权设备无法控制键鼠。
 
 ## 🚀 使用

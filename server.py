@@ -70,7 +70,7 @@ try:
 except ImportError:
     webview = None
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 # 兼容 Windows 打包后控制台默认 GBK 编码，避免输出 emoji 时 UnicodeEncodeError
 try:
@@ -1293,17 +1293,18 @@ async def handle_connect_page(req):
     body = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>豆包喵喵 · 连接手机</title><style>
-*{box-sizing:border-box}body{margin:0;padding:32px 20px;background:#F9F5F0;color:#5D4037;
-font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;text-align:center}
-.card{max-width:520px;margin:0 auto;background:#fff;border-radius:20px;padding:28px;
-box-shadow:0 10px 40px rgba(93,64,55,.10)}
-h1{font-size:20px;margin:0 0 6px}p{font-size:13px;color:#8D6E63;line-height:1.8}
-.addr{display:block;width:100%;margin:14px 0;padding:12px;border:1px solid #EADFD3;
-border-radius:10px;background:#FFF9F0;font-size:14px;word-break:break-all;color:#5D4037}
-button{border:0;border-radius:10px;padding:11px 22px;background:#FFB74D;color:#4E3220;
-font-weight:700;font-size:14px;cursor:pointer}button:hover{background:#FFA726}
-.code{font-family:ui-monospace,Consolas,monospace;background:#F3E9DC;padding:3px 8px;border-radius:6px}
-.tips{text-align:left;margin-top:22px;font-size:12px;color:#8D6E63;line-height:2}
+:root{color-scheme:light dark;--p:#236488;--on-p:#ffffff;--pc:#c7e7ff;--on-pc:#004c6d;--s:#f6fafe;--on-s:#181c20;--sv:#41484d;--sc:#f1f4f9;--sh:#ffffff;--olv:#c1c7ce}
+@media(prefers-color-scheme:dark){:root{--p:#93cdf6;--on-p:#00344c;--pc:#004c6d;--on-pc:#c7e7ff;--s:#101417;--on-s:#dfe3e7;--sv:#c1c7ce;--sc:#181c20;--sh:#004c6d;--olv:#41484d}}
+*{box-sizing:border-box}body{margin:0;padding:32px 20px;background:var(--s);color:var(--on-s);
+font-family:Roboto,"Noto Sans SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif;text-align:center}
+.card{max-width:480px;margin:0 auto;background:var(--sc);border-radius:28px;padding:28px;box-shadow:0 1px 2px rgba(0,0,0,.12)}
+h1{font-size:24px;line-height:32px;font-weight:500;margin:0 0 8px}p{font-size:14px;line-height:22px;color:var(--sv)}
+.addr{display:block;width:100%;margin:16px 0;padding:12px 14px;border:0;border-radius:12px;background:var(--sh);
+font-family:"Roboto Mono",Consolas,monospace;font-size:13px;line-height:1.5;word-break:break-all;color:var(--on-s)}
+button{border:0;border-radius:9999px;height:40px;padding:0 24px;background:var(--p);color:var(--on-p);
+font-weight:500;font-size:14px;cursor:pointer;transition:opacity .15s}button:hover{opacity:.9}button:active{opacity:.82}
+.code{font-family:"Roboto Mono",Consolas,monospace;background:var(--pc);color:var(--on-pc);padding:3px 8px;border-radius:8px;font-size:13px}
+.tips{text-align:left;margin-top:24px;font-size:13px;color:var(--sv);line-height:2;border-top:1px solid var(--olv);padding-top:16px}
 </style></head><body><div class="card">
 <h1>🐾 用手机扫码连接</h1><p>手机与电脑需在同一 Wi-Fi 下</p>
 __CATDB_IMG__
@@ -1355,6 +1356,18 @@ async def handle_manifest(req):
     with open(path, 'rb') as f:
         data = f.read()
     return web.Response(body=data, content_type='application/manifest+json', headers={'Cache-Control': 'no-cache'})
+
+
+async def handle_icon(req):
+    """www/cat_icon.svg：手机端品牌图标与 PWA manifest 图标"""
+    base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+    path = os.path.join(base, 'www', 'cat_icon.svg')
+    if not os.path.isfile(path):
+        return web.Response(status=404)
+    with open(path, 'rb') as f:
+        data = f.read()
+    return web.Response(body=data, content_type='image/svg+xml',
+                        headers={'Cache-Control': 'public, max-age=86400'})
 
 # ============== 日志回环缓冲（供桌面 GUI 日志面板） ==============
 import collections
@@ -1719,6 +1732,7 @@ def _start_service_inner():
         app.router.add_get('/connect', handle_connect_page)
         app.router.add_get('/desktop.html', handle_desktop)
         app.router.add_get('/manifest.json', handle_manifest)
+        app.router.add_get('/cat_icon.svg', handle_icon)
         # JSON API（浏览器模式的桌面 GUI 使用；pywebview 模式走 window.pywebview.api）
         app.router.add_get('/api/status', handle_api_status)
         app.router.add_get('/api/logs', handle_api_logs)
