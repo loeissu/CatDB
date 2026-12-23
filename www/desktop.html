@@ -865,7 +865,7 @@
     <div class="brand">
         <span class="logo">🐱</span>
         <span class="name">豆包喵喵</span>
-        <span class="ver" id="verTag">v2.5.3</span>
+        <span class="ver" id="verTag">v2.5.4</span>
     </div>
     <span class="state-pill" id="statePill"><span class="dot"></span><span id="stateText">正在连接…</span></span>
     <div class="meta">
@@ -1086,7 +1086,7 @@ async function postAction(body) {
 
 /* ---------- 状态 ---------- */
 let S = { running: false, port: 0, ip: '', ips: [], touchpad_enabled: true, hotkey: 'f9',
-          auto_start: false, version: '2.5.3', input_mode: 'unicode', live_typing: '', live_typing_ts: 0,
+          auto_start: false, version: '2.5.4', input_mode: 'unicode', live_typing: '', live_typing_ts: 0,
           auth_token: '', connect_url: '', clients: 0 };
 let curIP = '';
 let toastTimer = null;
@@ -1120,7 +1120,7 @@ function renderStatus() {
         : '服务未启动';
     $('topIp').textContent = S.ip || '—';
     $('topPort').textContent = on ? String(S.port) : '—';
-    $('verTag').textContent = 'v' + (S.version || '2.5.3');
+    $('verTag').textContent = 'v' + (S.version || '2.5.4');
     const btn = $('powerBtn');
     btn.textContent = on ? '停止服务' : '启动服务';
     btn.classList.toggle('stop', on);

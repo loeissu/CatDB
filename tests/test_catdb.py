@@ -1077,6 +1077,17 @@ class TestInputHistory(CatDBTestCase):
                 saved = json.load(f)['items']
             self.assertEqual([x['id'] for x in saved], ['b'])
 
+    def test_minimized_start_keeps_hidden_native_window(self):
+        """v2.5.4：--minimized 开机静默启动仍预创建隐藏原生窗口，托盘打开面板/再次双击桌面图标唤起原生窗口，不变成浏览器页。"""
+        src = read('server.py')
+        self.assertIn('def run_gui_mode(minimized=False):', src)
+        self.assertIn('hidden=bool(minimized)', src)
+        self.assertIn('focus=not bool(minimized)', src)
+        self.assertIn('return run_gui_mode(minimized=True)', src)
+        self.assertIn('def _run_tray_only_mode():', src)
+        self.assertIn("action == 'show_window'", src)
+        self.assertIn('_notify_existing_show_window()', src)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

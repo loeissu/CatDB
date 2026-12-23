@@ -8,8 +8,8 @@
 ## 📦 下载安装
 
 - **最新版本**：<https://github.com/loeissu/CatDB/releases/latest>
-- **v2.5.3（当前版本）**：<https://github.com/loeissu/CatDB/releases/tag/v2.5.3>
-  - 直接下载 Windows 单文件：`CatDB_Windows_v2.5.3.exe`（由 GitHub Actions 在 `windows-latest` 自动跑测试并构建，见 `.github/workflows/build.yml`）。
+- **v2.5.4（当前版本）**：<https://github.com/loeissu/CatDB/releases/tag/v2.5.4>
+  - 直接下载 Windows 单文件：`CatDB_Windows_v2.5.4.exe`（由 GitHub Actions 在 `windows-latest` 自动跑测试并构建，见 `.github/workflows/build.yml`）。
 
 ---
 
@@ -39,7 +39,7 @@
 ```bash
 pip install -r requirements.txt
 python server.py                      # 桌面 GUI
-python server.py --minimized          # 仅托盘
+python server.py --minimized          # 开机静默（预创建隐藏原生窗口 + 托盘；双击桌面图标/托盘「打开面板」唤起原生窗口）
 python -m unittest discover -s tests -v    # 跑测试（CI 打包前强制通过）
 pyinstaller CatDB.spec --noconfirm    # 或双击 build_portable.bat
 ```

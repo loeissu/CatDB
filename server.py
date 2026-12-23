@@ -70,7 +70,7 @@ try:
 except ImportError:
     webview = None
 
-__version__ = "2.5.3"
+__version__ = "2.5.4"
 
 # 兼容 Windows 打包后控制台默认 GBK 编码，避免输出 emoji 时 UnicodeEncodeError
 try:
@@ -2088,6 +2088,9 @@ async def handle_api_action(req):
     if not isinstance(body, dict):
         return _json({'success': False, 'error': 'invalid body'}, 400)
     action = body.get('action')
+    if action == 'show_window':
+        ok = _show_gui_window()
+        return _json({'success': ok})
     if action == 'start':
         ok, port = start_service_now()
         return _json({'success': ok, **build_status_payload()})
@@ -2282,6 +2285,7 @@ def stop_service_now():
 tray_icon = None
 _tray_active = False       # 系统托盘是否创建成功（决定点 X 是否拦截为「最小化到托盘」）
 _gui_window = None         # GUI 模式窗口引用（托盘「打开面板」优先还原该窗口）
+_gui_window_creation_done = False  # 启动早期：服务已就绪但窗口还在创建（用于延迟唤起）
 _allow_exit = False        # 置 True 后放行真正退出（托盘/界面「退出」时设置）
 _SINGLE_INSTANCE_MUTEX = None
 
@@ -2301,15 +2305,106 @@ def _on_gui_window_closing():
     return False  # 取消本次关闭
 
 
-def _show_gui_window():
-    """把已最小化的 GUI 窗口恢复到前台（pystray 回调线程调用；异常则降级浏览器）"""
+_gui_show_retry_lock = threading.Lock()
+_gui_show_retry_running = False
+
+
+def _try_show_gui_window_now():
+    """尝试立即把原生窗口唤起到前台；窗口尚未初始化完成时返回 False。"""
     w = _gui_window
     if w is None:
         return False
+    gui = getattr(w, 'gui', None)
+    native = getattr(w, 'native', None)
+    if gui is None or native is None:
+        return False
+    # 隐藏窗口初始化阶段（Show 后立即 Hide）IsWindowVisible 会短暂为真，必须等页面 loaded
+    # 完成后再唤起，避免把初始化瞬态误判为成功导致窗口其实仍隐藏。
+    events = getattr(w, 'events', None)
+    loaded = getattr(events, 'loaded', None) if events is not None else None
+    if loaded is not None and not loaded.is_set():
+        return False
     try:
-        w.restore()
-        w.show()
+        if hasattr(gui, 'restore'):
+            try:
+                gui.restore(w.uid)
+            except Exception:
+                pass
+        if hasattr(gui, 'show'):
+            gui.show(w.uid)
+        else:
+            w.restore()
+            w.show()
+        # 校验窗口真的可见（hidden=True 预创建的窗口在平台实例尚未就绪时 show 可能为空操作）
+        try:
+            import ctypes
+            hwnd = int(native.Handle)
+            if hwnd and not ctypes.windll.user32.IsWindowVisible(hwnd):
+                return False
+        except Exception:
+            pass
         return True
+    except Exception as e:
+        logger.debug('唤起桌面窗口暂未就绪: %s', e)
+        return False
+
+
+def _schedule_gui_show_retry(max_wait=15.0):
+    """启动早期窗口尚未就绪时后台短暂重试唤起，避免误判失败退回浏览器。"""
+    global _gui_show_retry_running
+    with _gui_show_retry_lock:
+        if _gui_show_retry_running:
+            return
+        _gui_show_retry_running = True
+
+    def _worker():
+        global _gui_show_retry_running
+        try:
+            deadline = time.time() + max_wait
+            while time.time() < deadline:
+                time.sleep(0.25)
+                if _try_show_gui_window_now():
+                    logger.info('桌面窗口已就绪并唤起')
+                    return
+        finally:
+            with _gui_show_retry_lock:
+                _gui_show_retry_running = False
+
+    threading.Thread(target=_worker, daemon=True, name='catdb-show-gui').start()
+
+
+def _show_gui_window():
+    """把已最小化/隐藏的 GUI 窗口恢复到前台（pystray / HTTP 回调线程调用；异常则降级浏览器）。
+    直接走平台层 show/restore，避开 Window.show/restore 的 events.shown 20 秒等待：
+    --minimized 预创建的 hidden 窗口在首次唤起前 events.shown 可能尚未置位，走封装会卡住并误判失败。"""
+    global _gui_window_creation_done
+    w = _gui_window
+    if w is None:
+        # 开机瞬间服务先就绪、窗口实例随后才创建：排程重试并视为已受理
+        if not _gui_window_creation_done:
+            _schedule_gui_show_retry()
+            return True
+        return False
+    if _try_show_gui_window_now():
+        return True
+    _schedule_gui_show_retry()
+    return True
+
+
+def _notify_existing_show_window():
+    """第二实例启动时通知已运行实例唤起原生桌面窗口（含开机自启隐藏窗口）。"""
+    try:
+        import urllib.request
+        port = int(CONFIG.get('port', 5000))
+        req = urllib.request.Request(
+            f'http://127.0.0.1:{port}/api/action',
+            data=json.dumps({'action': 'show_window'}).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with urllib.request.urlopen(req, timeout=2.5) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+        return bool(data.get('success'))
     except Exception:
         return False
 
@@ -2540,7 +2635,8 @@ def create_tray_icon():
         return False
 
 # ============== 主入口（--minimized / 托盘静默模式） ==============
-def run_tray_mode():
+def _run_tray_only_mode():
+    """纯托盘兜底模式：无 pywebview 或原生窗口创建失败时使用；打开面板只能走浏览器。"""
     ok, port = start_service_now()
     if not ok:
         logger.error('服务启动失败，请检查端口占用后重试')
@@ -2554,6 +2650,14 @@ def run_tray_mode():
         pass
     finally:
         stop_service_now()
+
+
+def run_tray_mode():
+    """--minimized（开机自启）：仍创建原生 pywebview 窗口但隐藏，
+    托盘「打开面板」/ 再次双击桌面图标直接唤起原生窗口，不再打开浏览器页面。"""
+    if webview is not None:
+        return run_gui_mode(minimized=True)
+    return _run_tray_only_mode()
 
 # ============== 桌面 GUI 集成 ==============
 class WebviewAPI:
@@ -3057,6 +3161,11 @@ def _acquire_single_instance():
         if not _SINGLE_INSTANCE_MUTEX:
             return True
         if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            # 已有实例在运行：优先通知它唤起原生桌面窗口（例如开机自启的隐藏窗口），
+            # 成功则静默退出，不再弹「已经开了一个客户端」让人误以为打不开。
+            if _notify_existing_show_window():
+                logger.info('检测到已运行实例，已唤起其桌面窗口（本实例退出）')
+                return False
             try:
                 ctypes.windll.user32.MessageBoxW(
                     0,
@@ -3071,26 +3180,36 @@ def _acquire_single_instance():
 
 
 # ============== GUI / 托盘双模式启动入口 ==============
-def run_gui_mode():
+def run_gui_mode(minimized=False):
     """桌面 GUI 模式：先启动后端服务，再打开本地加载的 desktop.html 窗口。
-    页面由本地文件提供（不依赖 127.0.0.1 的 HTTP），彻底规避端口猜测/竞态导致的 404。"""
-    global main_loop
+    页面由本地文件提供（不依赖 127.0.0.1 的 HTTP），彻底规避端口猜测/竞态导致的 404。
+    minimized=True（开机自启）：仍创建原生 pywebview 窗口但隐藏且不置前，
+    托盘「打开面板」或再次双击桌面 EXE 时直接唤起该窗口，不再退化为浏览器页面。"""
+    global main_loop, _gui_window_creation_done
     if webview is None:
+        _gui_window_creation_done = True
         logger.error('缺少 pywebview，无法启动桌面界面。请执行: pip install pywebview')
+        if minimized:
+            return _run_tray_only_mode()
         return
+    _gui_window_creation_done = False
 
-    # 启动进度条：双击后立即给出视觉反馈，主窗口真正显示后自动关闭
-    splash_show()
-    splash_set(5, '正在初始化…')
+    # 启动进度条：正常 GUI 启动立即给视觉反馈；--minimized 静默启动不弹任何窗口
+    if not minimized:
+        splash_show()
+        splash_set(5, '正在初始化…')
     ok, port = start_service_now()
     if ok:
-        splash_set(28, '本地服务已就绪')
+        if not minimized:
+            splash_set(28, '本地服务已就绪')
         # 防火墙未放行时，手机将无法从局域网访问 —— 首次启动自动引导一键放行
         if platform.system() == 'Windows' and not firewall_rule_exists():
-            splash_set(36, '正在检查网络防火墙…')
+            if not minimized:
+                splash_set(36, '正在检查网络防火墙…')
             logger.info('🛡️ 检测到 Windows 防火墙尚未放行 CatDB，手机将无法通过局域网连接；点击托盘菜单或设置里的「防火墙放行」可一键解决')
     else:
-        splash_set(28, '本地服务未启动（可稍后手动启动）')
+        if not minimized:
+            splash_set(28, '本地服务未启动（可稍后手动启动）')
         logger.warning('后端服务未能自动启动，界面将以“未运行”状态打开（可手动点击启动）')
 
     # pywebview 加载本地文件：file:// URL，路径含空格/中文也安全
@@ -3101,7 +3220,8 @@ def run_gui_mode():
     except Exception:
         url = f'http://127.0.0.1:{CONFIG.get("port", 5000)}/desktop.html'
 
-    splash_set(45, '正在创建界面窗口…')
+    if not minimized:
+        splash_set(45, '正在创建界面窗口…')
     global _gui_window
     try:
         # 默认窗口给足呼吸空间（三块内容不再靠压缩间距硬塞）；按屏幕尺寸自适应上限
@@ -3124,9 +3244,16 @@ def run_gui_mode():
             resizable=True,
             js_api=webview_api,
             background_color='#FFF8F7',
+            hidden=bool(minimized),
+            focus=not bool(minimized),
         )
     except Exception as e:
         # 原生窗口创建失败时降级：浏览器打开桌面页 + 托盘常驻，保证功能可用
+        _gui_window_creation_done = True
+        if minimized:
+            logger.error('创建隐藏桌面窗口失败，降级为纯托盘模式（打开面板时将使用浏览器）: %s', e)
+            splash_close()
+            return _run_tray_only_mode()
         logger.error('创建桌面窗口失败，已降级为浏览器模式: %s', e)
         try:
             webbrowser.open(f'http://127.0.0.1:{CONFIG.get("port", 5000)}/desktop.html')
@@ -3135,13 +3262,16 @@ def run_gui_mode():
         splash_close()
         run_tray_mode()
         return
+    _gui_window_creation_done = True
 
-    splash_set(62, '界面窗口已创建')
+    if not minimized:
+        splash_set(62, '界面窗口已创建')
     # 主窗口真正显示时：进度条到 100% 并关闭启动画面
     try:
         _gui_window.events.shown += _on_main_window_shown
     except Exception as e:
-        logger.warning('绑定主窗口 shown 事件失败（启动画面将由看门狗兜底关闭）: %s', e)
+        if not minimized:
+            logger.warning('绑定主窗口 shown 事件失败（启动画面将由看门狗兜底关闭）: %s', e)
 
     # 系统托盘 + 「关闭窗口 → 最小化到托盘」
     # （托盘创建失败则保持原「关闭即退出」行为，避免窗口隐藏后无法恢复）
@@ -3150,15 +3280,20 @@ def run_gui_mode():
             _gui_window.events.closing += _on_gui_window_closing
             logger.info('已启用：点关闭按钮将最小化到系统托盘')
         except Exception as e:
-            logger.warning('绑定窗口关闭拦截失败，保持原退出行为: %s', e)
+            if not minimized:
+                logger.warning('绑定窗口关闭拦截失败，保持原退出行为: %s', e)
 
-    splash_set(88, '正在加载界面…')
+    if not minimized:
+        splash_set(88, '正在加载界面…')
+    else:
+        logger.info('开机静默启动：原生窗口已预创建（隐藏），点托盘「打开面板」或再次双击桌面图标即可唤起')
     logger.info('启动耗时：从进程启动到窗口就绪 %.0f ms',
                 (time.time() - _APP_START_TS) * 1000)
     try:
         webview.start(debug=False)
     finally:
-        splash_close()
+        if not minimized:
+            splash_close()
         # 窗口关闭后停止后端，避免残留进程占端口
         if service_is_running():
             stop_service_now()
