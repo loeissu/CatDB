@@ -8,8 +8,8 @@
 ## 📦 下载安装
 
 - **最新版本**：<https://github.com/loeissu/CatDB/releases/latest>
-- **v2.5.4（当前版本）**：<https://github.com/loeissu/CatDB/releases/tag/v2.5.4>
-  - 直接下载 Windows 单文件：`CatDB_Windows_v2.5.4.exe`（由 GitHub Actions 在 `windows-latest` 自动跑测试并构建，见 `.github/workflows/build.yml`）。
+- **v2.5.5（当前版本）**：<https://github.com/loeissu/CatDB/releases/tag/v2.5.5>
+  - 直接下载 Windows 单文件：`CatDB_Windows_v2.5.5.exe`（由 GitHub Actions 在 `windows-latest` 自动跑测试并构建，见 `.github/workflows/build.yml`）。
 
 ---
 
@@ -22,7 +22,7 @@
 - **输入历史（v2.5.2 起，v2.5.3 长内容增强）**：手机端底部新增「历史」按钮，清空/发送/自动清空/电脑清屏时先在**手机本地独立保存**当前全文，点「清空」也不丢；条目支持复制与填回输入框。**单条文本不截断**（几万字 AI 提示词完整保存），按总容量预算（30 万字符）+ 100 条兜底在每次保存/加载时自动清理最旧完整记录，最新一条始终保留；手机离线独立保存并联网合并同步到电脑 `input_history.json`（多台手机同步显示）；清空全部历史需两步确认。
 - **触控板 / 快捷键 / 图片**：手机可当无线触控板、发送自定义快捷键、把照片直接粘贴到电脑光标处。
 - **桌面常驻**：系统托盘、关闭最小化到托盘、开机自启、深浅色主题、运行日志（唯一分割条拖拽 / 双击复位 / 键盘可调）、防火墙一键放行。
-- **Material 3 设计**（v2.5.0 起）：配色由 Google 官方 `material-color-utilities`（HCT `SchemeTonalSpot`）生成，4 套种子色（山茶（默认）/ 远山蓝 / 鸢尾紫 / 青岚绿）× 明暗主题；保留原棕色猫猫吉祥物与原始图标。桌面端采用 M3 Supporting pane（主窗格 + 360dp 辅助窗格，默认窗口 1040×780 自适应、矮窗口整体滚动），手机端采用 Compact 布局 + Modal bottom sheet（48dp 可拖拽吸顶手柄）+ Filled text field / Slider / Switch / FAB / Assist chips，平板/桌面浏览器下自动收束为居中 560dp 窄壳。
+- **Material 3 设计**（v2.5.0 起）：配色由 Google 官方 `material-color-utilities`（HCT `SchemeTonalSpot`）生成，4 套种子色（远山蓝（默认，v2.5.5 起）/ 山茶 / 鸢尾紫 / 青岚绿）× 明暗主题；保留原棕色猫猫吉祥物与原始图标。桌面端采用 M3 Supporting pane（主窗格 + 360dp 辅助窗格，默认窗口 1040×780 自适应、矮窗口整体滚动），手机端采用 Compact 布局 + Modal bottom sheet（48dp 可拖拽吸顶手柄）+ Filled text field / Slider / Switch / FAB / Assist chips，平板/桌面浏览器下自动收束为居中 560dp 窄壳。
 - **连接码鉴权**：首次启动自动生成连接码，二维码与地址自带连接码，手机无感连接；未授权设备无法控制键鼠。
 
 ## 🚀 使用

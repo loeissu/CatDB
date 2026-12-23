@@ -711,6 +711,25 @@ class TestV240Fixes(CatDBTestCase):
         self.assertIn('/cat_icon.svg', read('server.py'))
         self.assertIn('handle_icon', read('server.py'))
 
+    def test_default_palette_is_blue(self):
+        """v2.5.5：默认主题颜色改为远山蓝（未选择时浅色/深色均以蓝色为 :root/默认 token，山茶仍可手动选择）。"""
+        desk = read('www/desktop.html')
+        phone = read('www/index.html')
+        self.assertIn(':root,\n    html[data-palette="blue"] {', desk)
+        self.assertIn(':root,\n    html[data-palette="blue"] {', phone)
+        self.assertIn('html[data-theme="dark"],\n    html[data-theme="dark"][data-palette="blue"] {', desk)
+        self.assertIn('html[data-theme="dark"],\n    html[data-theme="dark"][data-palette="blue"] {', phone)
+        self.assertIn("apply(getL() || 'blue');", desk)
+        self.assertIn("applyPalette(localStorage.getItem(KEY) || 'blue');", phone)
+        self.assertIn('class="palette-chip selected" data-palette="blue"', desk)
+        self.assertIn('class="palette-chip selected" data-palette="blue"', phone)
+        self.assertIn('html[data-palette="rose"] {', desk)
+        self.assertIn('html[data-palette="rose"] {', phone)
+        manifest = read('www/manifest.json')
+        self.assertIn('"theme_color": "#f6fafe"', manifest)
+        self.assertIn('"background_color": "#f6fafe"', manifest)
+        self.assertIn('--p:#236488', read('server.py'))
+
     def test_port_probe_excludes_reuseaddr_on_windows(self):
         src = inspect.getsource(srv.check_port_available)
         self.assertIn('SO_EXCLUSIVEADDRUSE', src)
@@ -775,7 +794,7 @@ class TestV240Fixes(CatDBTestCase):
         # 桌面窗口自适应放大，避免靠压缩间距硬塞
         self.assertIn('min(1040', srv_src)
         self.assertIn('min(780', srv_src)
-        self.assertIn("background_color='#FFF8F7'", srv_src)
+        self.assertIn("background_color='#f6fafe'", srv_src)
 
     def test_low_latency_sync_scheduler_and_injection(self):
         """低延迟同步：默认 120ms 节流+尾沿；语音听写 composition 可流式；拼音不泄露；退格批量化；TCP_NODELAY。"""

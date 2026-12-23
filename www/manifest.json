@@ -4,8 +4,8 @@
   "description": "手机语音输入 → 电脑实时上屏",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#FFF8F7",
-  "theme_color": "#FFF8F7",
+  "background_color": "#f6fafe",
+  "theme_color": "#f6fafe",
   "orientation": "any",
   "icons": [
     {

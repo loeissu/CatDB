@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.5.5] - 2026-12-23
+
+### Changed（默认主题颜色改为远山蓝）
+- 桌面端与手机端默认配色由山茶玫瑰改为**远山蓝**（`blue`）：未在 localStorage 保存过配色选择时，浅色/深色均直接使用远山蓝 token（`:root` 与深色默认规则切到 blue，避免首屏闪一下山茶色）；「山茶 / 远山蓝 / 鸢尾紫 / 青岚绿」4 套配色仍可随时手动切换，已手动选择过配色的用户保持原选择。
+- 连接引导页 `/connect` 默认配色同步改为远山蓝（浅色 `#236488` / 深色 `#93cdf6`，与桌面、手机端 M3 token 一致）；`manifest.json` 的 `theme_color` / `background_color` 与桌面窗口 `background_color` 改为远山蓝浅色 surface `#f6fafe`；手机端 `theme-color` 初始值同步更新。
+- 桌面/手机设置里的「远山蓝」配色芯片默认高亮（selected / aria-checked=true）。
+
+### Tests & Verification
+- 单元测试 69 → **70 条**全部通过（新增 `test_default_palette_is_blue`：校验两端默认 `:root`/深色规则为 blue、JS 默认回退 `'blue'`、默认高亮芯片、manifest/theme-color/webview background 与 `/connect` 主色）。
+
 ## [2.5.4] - 2026-12-23
 
 ### Fixed（开机静默启动后打开面板变成浏览器页面）

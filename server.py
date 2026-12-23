@@ -70,7 +70,7 @@ try:
 except ImportError:
     webview = None
 
-__version__ = "2.5.4"
+__version__ = "2.5.5"
 
 # 兼容 Windows 打包后控制台默认 GBK 编码，避免输出 emoji 时 UnicodeEncodeError
 try:
@@ -1416,8 +1416,8 @@ async def handle_connect_page(req):
     body = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>豆包喵喵 · 连接手机</title><style>
-:root{color-scheme:light dark;--p:#8d495a;--on-p:#ffffff;--pc:#ffd9df;--on-pc:#713342;--s:#fff8f7;--on-s:#22191b;--sv:#524345;--sc:#fff0f1;--sh:#ffd9df;--olv:#d6c2c4}
-@media(prefers-color-scheme:dark){:root{--p:#ffb1c1;--on-p:#551d2c;--pc:#713342;--on-pc:#ffd9df;--s:#191113;--on-s:#efdee0;--sv:#d6c2c4;--sc:#22191b;--sh:#5b3f45;--olv:#524345}}
+:root{color-scheme:light dark;--p:#236488;--on-p:#ffffff;--pc:#c7e7ff;--on-pc:#004c6d;--s:#f6fafe;--on-s:#181c20;--sv:#41484d;--sc:#f1f4f9;--sh:#e5e8ed;--olv:#c1c7ce}
+@media(prefers-color-scheme:dark){:root{--p:#93cdf6;--on-p:#00344c;--pc:#004c6d;--on-pc:#c7e7ff;--s:#101417;--on-s:#dfe3e7;--sv:#c1c7ce;--sc:#181c20;--sh:#262a2e;--olv:#41484d}}
 *{box-sizing:border-box}body{margin:0;padding:32px 20px;background:var(--s);color:var(--on-s);
 font-family:Roboto,"Noto Sans SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif;text-align:center}
 .card{max-width:480px;margin:0 auto;background:var(--sc);border-radius:28px;padding:28px;box-shadow:0 1px 2px rgba(0,0,0,.12)}
@@ -3243,7 +3243,7 @@ def run_gui_mode(minimized=False):
             min_size=(900, 620),
             resizable=True,
             js_api=webview_api,
-            background_color='#FFF8F7',
+            background_color='#f6fafe',
             hidden=bool(minimized),
             focus=not bool(minimized),
         )
