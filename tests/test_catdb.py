@@ -1003,17 +1003,79 @@ class TestInputHistory(CatDBTestCase):
         self.assertIn("dtype == 'history_add'", server_src)
         self.assertIn("'type': 'history_update'", server_src)
         self.assertIn("'type': 'history_ack'", server_src)
+        self.assertNotIn('MAX_INPUT_HISTORY_ENTRY', server_src)
         phone = read('www/index.html')
         for token in ('id="historyBtn"', 'id="historyModal"', 'id="historyList"',
                       'id="historyClearBtn"', "type: 'history_list'", 'history_update',
                       "type: 'history_clear'", "type: 'history_add'", 'history_ack',
                       '填回输入框', 'textEl.textContent = item.text',
                       "id=\"historyBadge\"", 'inputHistoryPending', 'recordMobileHistory(clearingText)',
-                      'flushPendingHistory', 'pendingHistory', 'source: \'phone\''):
+                      'flushPendingHistory', 'pendingHistory', 'source: \'phone\'',
+                      'trimHistoryItems', 'HISTORY_MAX_TOTAL_CHARS', 'persistHistoryList'):
             self.assertTrue(token in phone, '手机端缺少输入历史相关实现: %s' % token)
         # 清空动作必须先本地记录再发 reset，且本地记录不依赖 WS 连接
         self.assertIn("if (clearingText && clearingText.trim()) recordMobileHistory(clearingText);", phone)
         self.assertNotIn('historyList.innerHTML = item.text', phone)
+
+    def test_long_prompt_is_not_truncated(self):
+        """v2.5.3：单条超长提示词不截断（旧的 20000 字符硬截断已移除），磁盘同样完整保存。"""
+        long_text = '长提示词' * 10000  # 40000 字符
+        self.assertEqual(len(long_text), 40000)
+        saved = srv.record_input_history(long_text, start_ts=100, end_ts=101)
+        self.assertEqual(saved['text'], long_text)
+        hist = srv.get_input_history()
+        self.assertEqual(len(hist[0]['text']), 40000)
+        self.assertEqual(hist[0]['text'], long_text)
+        with open(srv.input_history_path(), encoding='utf-8') as f:
+            self.assertEqual(json.load(f)['items'][0]['text'], long_text)
+        # 手机端 history_add 路径同样不截断
+        phone_text = '手机长提示词' * 7000  # 42000 字符
+        item, added = srv.upsert_input_history({
+            'id': 'm-long', 'text': phone_text, 'startTs': 200, 'endTs': 201, 'duration': 1,
+        })
+        self.assertTrue(added)
+        self.assertEqual(item['text'], phone_text)
+        self.assertEqual(len(srv.get_input_history()[0]['text']), 42000)
+
+    def test_history_total_budget_trims_oldest_and_always_keeps_newest_whole(self):
+        """v2.5.3：不限制单条长度，改为按总字符预算频繁清理更旧记录（最新一条始终完整保留）。"""
+        with mock.patch.object(srv, 'MAX_INPUT_HISTORY_TOTAL_CHARS', 50000):
+            a = 'A' * 30000
+            b = 'B' * 30000
+            c = 'C' * 60000  # 单条本身超过总预算
+            srv.record_input_history(a, start_ts=1000, end_ts=1001)
+            srv.record_input_history(b, start_ts=2000, end_ts=2001)
+            hist = srv.get_input_history()
+            self.assertEqual([x['text'][:1] for x in hist], ['B'])
+            self.assertEqual(len(hist[0]['text']), 30000)
+            with open(srv.input_history_path(), encoding='utf-8') as f:
+                self.assertEqual(len(json.load(f)['items']), 1)
+            # 新的一条自身超预算：完整保留新条目，其余旧记录立即清掉
+            srv.record_input_history(c, start_ts=3000, end_ts=3001)
+            hist = srv.get_input_history()
+            self.assertEqual(len(hist), 1)
+            self.assertEqual(hist[0]['text'], c)
+            self.assertEqual(len(hist[0]['text']), 60000)
+            with open(srv.input_history_path(), encoding='utf-8') as f:
+                saved = json.load(f)['items']
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(len(saved[0]['text']), 60000)
+
+    def test_loading_legacy_oversized_history_file_cleans_up_immediately(self):
+        """v2.5.3：启动/首次加载旧版本遗留的超量历史时立即裁剪并回写，不等待下次输入。"""
+        with mock.patch.object(srv, 'MAX_INPUT_HISTORY_TOTAL_CHARS', 50000):
+            old_item = {'id': 'a', 'text': 'A' * 30000, 'startTs': 100, 'endTs': 101, 'duration': 1, 'source': 'server'}
+            new_item = {'id': 'b', 'text': 'B' * 30000, 'startTs': 200, 'endTs': 201, 'duration': 1, 'source': 'server'}
+            with open(srv.input_history_path(), 'w', encoding='utf-8') as f:
+                json.dump({'version': 1, 'items': [old_item, new_item]}, f, ensure_ascii=False)
+            srv.INPUT_HISTORY = []
+            srv._history_loaded = False
+            hist = srv.get_input_history()
+            self.assertEqual(len(hist), 1)
+            self.assertEqual(hist[0]['id'], 'b')
+            with open(srv.input_history_path(), encoding='utf-8') as f:
+                saved = json.load(f)['items']
+            self.assertEqual([x['id'] for x in saved], ['b'])
 
 
 if __name__ == '__main__':

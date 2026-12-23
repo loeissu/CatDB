@@ -1631,6 +1631,9 @@
         const HISTORY_CACHE_KEY = 'inputHistoryCache';
         const PENDING_HISTORY_KEY = 'inputHistoryPending';
         const HISTORY_PHONE_DEDUPE_SECONDS = 120;
+        const HISTORY_MAX_ITEMS = 100;
+        // 单条文本不截断（很长的 AI 提示词也能完整保留）；每次保存按总字符预算频繁清理旧记录。
+        const HISTORY_MAX_TOTAL_CHARS = 300000;
         let serverHistoryItems = [];
         let pendingHistory = [];
         let pendingSentIds = new Set();
@@ -1639,15 +1642,52 @@
         function isValidHistoryItem(x) {
             return !!(x && typeof x === 'object' && typeof x.text === 'string' && x.text.trim());
         }
+        function trimHistoryItems(items) {
+            if (!Array.isArray(items)) return [];
+            const sorted = items.filter(isValidHistoryItem);
+            sorted.sort((a, b) => (Number(b.endTs) || 0) - (Number(a.endTs) || 0));
+            const kept = [];
+            let totalChars = 0;
+            for (const item of sorted) {
+                if (kept.length >= HISTORY_MAX_ITEMS) break;
+                const len = item.text.length;
+                // 最新一条永远完整保留（即使自身超过预算）；预算不足时直接淘汰更旧的记录
+                if (kept.length && totalChars + len > HISTORY_MAX_TOTAL_CHARS) break;
+                kept.push(item);
+                totalChars += len;
+            }
+            return kept;
+        }
+        // localStorage 配额不足时从最旧记录开始成批丢弃后重试，保证最新内容优先落盘。
+        // 返回实际写入的数组；单条最新内容都放不下时返回 null（调用方仅在内存中保留）。
+        function persistHistoryList(key, items) {
+            let arr = items.slice();
+            while (arr.length) {
+                try {
+                    localStorage.setItem(key, JSON.stringify(arr));
+                    return arr;
+                } catch (e) {
+                    if (arr.length === 1) {
+                        try { localStorage.setItem(key, '[]'); } catch (e2) {}
+                        return null;
+                    }
+                    arr = arr.slice(0, Math.ceil(arr.length / 2));
+                }
+            }
+            try { localStorage.setItem(key, '[]'); } catch (e) {}
+            return [];
+        }
         function loadHistoryCache() {
             try {
                 const raw = localStorage.getItem(HISTORY_CACHE_KEY);
                 const arr = raw ? JSON.parse(raw) : [];
-                return Array.isArray(arr) ? arr.filter(isValidHistoryItem) : [];
+                return trimHistoryItems(Array.isArray(arr) ? arr.filter(isValidHistoryItem) : []);
             } catch (e) { return []; }
         }
         function saveHistoryCache(items) {
-            try { localStorage.setItem(HISTORY_CACHE_KEY, JSON.stringify(items)); } catch (e) {}
+            const trimmed = trimHistoryItems(items);
+            const saved = persistHistoryList(HISTORY_CACHE_KEY, trimmed);
+            return saved === null ? trimmed.slice(0, 1) : saved;
         }
         function normalizePendingItems(arr) {
             if (!Array.isArray(arr)) return [];
@@ -1666,8 +1706,7 @@
                     source: 'phone',
                 });
             });
-            out.sort((a, b) => (Number(b.endTs) || 0) - (Number(a.endTs) || 0));
-            return out.slice(0, 100);
+            return trimHistoryItems(out);
         }
         function loadPendingHistory() {
             try {
@@ -1676,7 +1715,10 @@
             } catch (e) { return []; }
         }
         function savePendingHistory() {
-            try { localStorage.setItem(PENDING_HISTORY_KEY, JSON.stringify(pendingHistory)); } catch (e) {}
+            pendingHistory = trimHistoryItems(pendingHistory);
+            const saved = persistHistoryList(PENDING_HISTORY_KEY, pendingHistory);
+            if (saved !== null) pendingHistory = saved;
+            else if (pendingHistory.length > 1) pendingHistory = pendingHistory.slice(0, 1);
         }
         // 手机端与服务端自动归档的同一会话判定：同 id，或服务端自动记录与手机记录文案相同且时间接近。
         // 两条手机端主动记录即便文案相同、时间接近也保留（用户确实输入了两次）。
@@ -1696,8 +1738,7 @@
                 if (out.some(s => historyLooksSameAsServer(p, s))) return;
                 out.push(p);
             });
-            out.sort((a, b) => (Number(b.endTs) || 0) - (Number(a.endTs) || 0));
-            return out.slice(0, 100);
+            return trimHistoryItems(out);
         }
         function reconcilePendingWithServer(items) {
             if (!pendingHistory.length) return;
@@ -1755,8 +1796,7 @@
                 source: 'phone',
             };
             pendingHistory.unshift(item);
-            pendingHistory.sort((a, b) => (Number(b.endTs) || 0) - (Number(a.endTs) || 0));
-            pendingHistory = pendingHistory.slice(0, 100);
+            pendingHistory = trimHistoryItems(pendingHistory);
             savePendingHistory();
             updateHistoryBadge();
             const modalEl = document.getElementById('historyModal');
@@ -1784,13 +1824,12 @@
             if (historyBtn) historyBtn.setAttribute('aria-label', n ? ('输入历史记录，共 ' + n + ' 条') : '输入历史记录');
             const sub = document.getElementById('historySub');
             if (sub) sub.textContent = n
-                ? ('共 ' + n + ' 条 · 清空时手机先本地保存，再同步到电脑，最多保留 100 条')
+                ? ('共 ' + n + ' 条 · 清空时先存手机再同步；单条不截断，旧记录自动清理')
                 : '清空、发送或电脑清屏后自动保存；手机离线时也会先记录在本机';
         }
         function setServerHistoryItems(items) {
             if (!Array.isArray(items)) return;
-            serverHistoryItems = items.filter(isValidHistoryItem).slice(0, 100);
-            saveHistoryCache(serverHistoryItems);
+            serverHistoryItems = saveHistoryCache(items);
             reconcilePendingWithServer(serverHistoryItems);
             updateHistoryBadge();
             const modalEl = document.getElementById('historyModal');
@@ -1972,6 +2011,7 @@
             if (e.target === historyModalEl) resetHistoryClearConfirm();
         });
         pendingHistory = loadPendingHistory();
+        savePendingHistory();
         setServerHistoryItems(loadHistoryCache());
 
         // ============ 自定义快捷键模块 ============

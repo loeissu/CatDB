@@ -70,7 +70,7 @@ try:
 except ImportError:
     webview = None
 
-__version__ = "2.5.2"
+__version__ = "2.5.3"
 
 # 兼容 Windows 打包后控制台默认 GBK 编码，避免输出 emoji 时 UnicodeEncodeError
 try:
@@ -136,7 +136,9 @@ INPUT_HISTORY_LOCK = threading.RLock()
 INPUT_HISTORY_VERSION = 0
 _history_loaded = False
 MAX_INPUT_HISTORY = 100
-MAX_INPUT_HISTORY_ENTRY = 20000
+# 单条文本不做截断（方便保存很长的 AI 提示词）；每次写入/加载时按总字符预算
+# 频繁淘汰最旧记录，始终完整保留最新一条。30 万字符约 0.9 MB UTF-8 / 0.6 MB UTF-16。
+MAX_INPUT_HISTORY_TOTAL_CHARS = 300000
 main_loop = None
 typing_in_progress = False
 rebase_triggered = False  # 标记是否已触发增量模式，避免重复触发
@@ -1674,8 +1676,6 @@ def _normalize_history_item(raw):
         text = str(text or '')
     if not text.strip():
         return None
-    if len(text) > MAX_INPUT_HISTORY_ENTRY:
-        text = text[:MAX_INPUT_HISTORY_ENTRY]
     try:
         start_ts = float(raw.get('startTs') or 0)
     except (TypeError, ValueError):
@@ -1701,10 +1701,30 @@ def _normalize_history_item(raw):
 HISTORY_PHONE_DEDUPE_SECONDS = 120
 
 
+def _trim_history_items(items):
+    """按时间从新到旧保留历史；超出条数或总字符预算时淘汰更旧条目。
+
+    单条文本永不截断：最新一条即使自身超过总字符预算也完整保留，并清掉其余旧条目。
+    返回列表按 endTs 升序（旧→新），与 INPUT_HISTORY 的内部顺序一致。
+    """
+    ordered = sorted(items, key=lambda x: float(x.get('endTs') or 0), reverse=True)
+    kept = []
+    total_chars = 0
+    for item in ordered:
+        if len(kept) >= MAX_INPUT_HISTORY:
+            break
+        text_len = len(item.get('text') or '')
+        if kept and total_chars + text_len > MAX_INPUT_HISTORY_TOTAL_CHARS:
+            break
+        kept.append(item)
+        total_chars += text_len
+    kept.reverse()
+    return kept
+
+
 def _history_sort_and_trim_locked():
-    INPUT_HISTORY.sort(key=lambda x: float(x.get('endTs') or 0))
-    if len(INPUT_HISTORY) > MAX_INPUT_HISTORY:
-        del INPUT_HISTORY[:-MAX_INPUT_HISTORY]
+    """每次保存历史前调用：频繁清理旧记录，避免总量随使用次数增长。"""
+    INPUT_HISTORY[:] = _trim_history_items(INPUT_HISTORY)
 
 
 def _load_input_history_locked():
@@ -1730,10 +1750,11 @@ def _load_input_history_locked():
         item = _normalize_history_item(raw)
         if item:
             cleaned.append(item)
-    cleaned.sort(key=lambda x: float(x.get('endTs') or 0))
-    if len(cleaned) > MAX_INPUT_HISTORY:
-        cleaned = cleaned[-MAX_INPUT_HISTORY:]
-    INPUT_HISTORY[:] = cleaned
+    before_trim = len(cleaned)
+    INPUT_HISTORY[:] = _trim_history_items(cleaned)
+    # 旧版本遗留的超量历史在加载时就地清理并落盘，不等到下次输入才缩小文件
+    if len(INPUT_HISTORY) != before_trim:
+        _save_input_history_locked()
 
 
 def _save_input_history_locked():
@@ -1763,7 +1784,7 @@ def _save_input_history_locked():
 
 
 def get_input_history():
-    """返回最新在前的历史副本（最多 MAX_INPUT_HISTORY 条）。"""
+    """返回最新在前的历史副本（受条数与总字符预算限制，单条文本不截断）。"""
     with INPUT_HISTORY_LOCK:
         _load_input_history_locked()
         return [dict(x) for x in reversed(INPUT_HISTORY)]
