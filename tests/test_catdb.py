@@ -730,6 +730,26 @@ class TestV240Fixes(CatDBTestCase):
         self.assertIn('"background_color": "#f6fafe"', manifest)
         self.assertIn('--p:#236488', read('server.py'))
 
+    def test_dark_theme_snackbar_and_shared_draft_removed(self):
+        """v2.5.6：深色模式 Snackbar 改用深色容器表面；共享草稿功能已移除。"""
+        desk = read('www/desktop.html')
+        phone = read('www/index.html')
+        srv = read('server.py')
+        for name, page in (('desktop', desk), ('phone', phone)):
+            self.assertIn('html[data-theme="dark"] #toast {', page, name)
+            block = page[page.index('html[data-theme="dark"] #toast {'):]
+            self.assertIn('background: var(--md-surface-container-highest);', block[:400], name)
+            self.assertIn('color: var(--md-on-surface);', block[:400], name)
+        self.assertIn('html[data-theme="dark"] #toast .toast-act { color: var(--md-primary); }', phone)
+        # 共享草稿入口、弹窗、协议和替换 API 不应再存在
+        for token in ('draft_get', 'draft_update', 'draft_apply', '/ws/desktop',
+                      'replace_foreground_with_text', 'shared_draft.json'):
+            self.assertNotIn(token, srv, token)
+        for token in ('id="draftBtn"', 'id="draftModal"', 'draftApplyBtn'):
+            self.assertNotIn(token, phone, token)
+        for token in ('id="draftEntry"', 'id="draftModal"', 'id="draftDeskInput"'):
+            self.assertNotIn(token, desk, token)
+
     def test_port_probe_excludes_reuseaddr_on_windows(self):
         src = inspect.getsource(srv.check_port_available)
         self.assertIn('SO_EXCLUSIVEADDRUSE', src)

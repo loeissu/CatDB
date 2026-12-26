@@ -1,5 +1,19 @@
 # Changelog
 
+## [2.5.6] - 2026-12-26
+
+### Fixed（深色模式 Snackbar 提示条发白）
+- **根因**：手机/桌面底部 Snackbar（`#toast`，「已清空 / 撤销」提示条）背景使用 `var(--md-inverse-surface)`；M3 的 inverse-surface 在浅色主题下是深色、在**深色主题反而是浅色**（蓝主题下为 `#dfe3e7`），因此深色模式出现白色提示条。
+- **修复**：两端新增 `html[data-theme="dark"] #toast` 覆盖为 `var(--md-surface-container-highest)` 背景 + `var(--md-on-surface)` 文字 + 内描边；手机端 `.toast-act` 操作文字改用 `var(--md-primary)`。浅色模式保持原样。
+
+### Removed（撤回未发布的共享草稿功能）
+- v2.6.0 曾加入 PC/手机共享草稿与整段替换（仅本地构建，未推送 GitHub）。按用户要求撤回全部共享草稿入口、弹窗、前端逻辑、WebSocket 协议、`/ws/desktop` 路由、`shared_draft.json` 持久化及 `replace_foreground_with_text`；主输入框、输入历史等 v2.5.5 行为保持不变。
+- 版本回到 v2.5.x 维护线并标记为 **v2.5.6**（本地构建；GitHub 最新 Release 仍为 v2.5.5）。已存在的 `%APPDATA%\CatDB\shared_draft.json` 不会被新版读取、修改或删除。
+
+### Tests & Verification
+- 单元测试 70 → **71 条**全部通过（新增 `test_dark_theme_snackbar_and_shared_draft_removed`：校验两端深色 Snackbar 使用深色容器表面、手机操作文字用主色，以及共享草稿协议/入口/API 已完全移除）。
+- 真实浏览器验证（14 项全过）：手机深色模式触发「已清空 / 撤销」Snackbar 实测背景 `rgb(49, 53, 57)`、文字 `rgb(223, 227, 231)`、操作文字 `rgb(147, 205, 246)`，浅色模式提示条保持原样 `rgb(45, 49, 53)`；手机无「草稿」按钮且帮助文案无共享草稿残留，主输入链路回归正常；桌面无「共享草稿」入口、版本标签 v2.5.6、深色 Snackbar 同为 `rgb(49, 53, 57)`；320px 窄屏无横向溢出；两端无未捕获 JS 异常。详见 `D:\CatDB\build_256\actual_validation_v256.md`。
+
 ## [2.5.5] - 2026-12-23
 
 ### Changed（默认主题颜色改为远山蓝）

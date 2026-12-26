@@ -784,6 +784,13 @@
         font-family: inherit; white-space: nowrap; cursor: pointer;
     }
     #toast .toast-act.show { display: inline-flex; }
+    /* 深色模式下的 Snackbar：M3 inverse-surface 在深色主题下是浅色，改用深色容器表面，避免白色提示条 */
+    html[data-theme="dark"] #toast {
+        background: var(--md-surface-container-highest);
+        color: var(--md-on-surface);
+        box-shadow: var(--md-elev-3), inset 0 0 0 1px var(--md-outline-variant);
+    }
+    html[data-theme="dark"] #toast .toast-act { color: var(--md-primary); }
     .modal h3 { font-size: 24px; line-height: 32px; font-weight: 500; letter-spacing: 0; margin-bottom: 16px; }
     .modal ul { padding-left: 20px; line-height: 1.75; font-size: 15px; color: var(--md-on-surface); }
 

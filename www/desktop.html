@@ -829,6 +829,12 @@
         max-width: calc(100vw - 48px);
     }
     #toast.show { opacity: 1; transform: translate(-50%, 0); }
+    /* 深色模式下的 Snackbar：改用深色容器表面，不再显示浅色 inverse-surface */
+    html[data-theme="dark"] #toast {
+        background: var(--md-surface-container-highest);
+        color: var(--md-on-surface);
+        box-shadow: var(--md-elev-3), inset 0 0 0 1px var(--md-outline-variant);
+    }
 
     /* ---------- Medium / Compact 响应式：支持窗格下移 ---------- */
     @media (max-width: 839px) {
@@ -865,7 +871,7 @@
     <div class="brand">
         <span class="logo">🐱</span>
         <span class="name">豆包喵喵</span>
-        <span class="ver" id="verTag">v2.5.5</span>
+        <span class="ver" id="verTag">v2.5.6</span>
     </div>
     <span class="state-pill" id="statePill"><span class="dot"></span><span id="stateText">正在连接…</span></span>
     <div class="meta">
@@ -1086,7 +1092,7 @@ async function postAction(body) {
 
 /* ---------- 状态 ---------- */
 let S = { running: false, port: 0, ip: '', ips: [], touchpad_enabled: true, hotkey: 'f9',
-          auto_start: false, version: '2.5.5', input_mode: 'unicode', live_typing: '', live_typing_ts: 0,
+          auto_start: false, version: '2.5.6', input_mode: 'unicode', live_typing: '', live_typing_ts: 0,
           auth_token: '', connect_url: '', clients: 0 };
 let curIP = '';
 let toastTimer = null;
@@ -1120,7 +1126,7 @@ function renderStatus() {
         : '服务未启动';
     $('topIp').textContent = S.ip || '—';
     $('topPort').textContent = on ? String(S.port) : '—';
-    $('verTag').textContent = 'v' + (S.version || '2.5.5');
+    $('verTag').textContent = 'v' + (S.version || '2.5.6');
     const btn = $('powerBtn');
     btn.textContent = on ? '停止服务' : '启动服务';
     btn.classList.toggle('stop', on);
