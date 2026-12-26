@@ -8,7 +8,7 @@
 
 ### Removed（撤回未发布的共享草稿功能）
 - v2.6.0 曾加入 PC/手机共享草稿与整段替换（仅本地构建，未推送 GitHub）。按用户要求撤回全部共享草稿入口、弹窗、前端逻辑、WebSocket 协议、`/ws/desktop` 路由、`shared_draft.json` 持久化及 `replace_foreground_with_text`；主输入框、输入历史等 v2.5.5 行为保持不变。
-- 版本回到 v2.5.x 维护线并标记为 **v2.5.6**（本地构建；GitHub 最新 Release 仍为 v2.5.5）。已存在的 `%APPDATA%\CatDB\shared_draft.json` 不会被新版读取、修改或删除。
+- 版本回到 v2.5.x 维护线并标记为 **v2.5.6**（2026-12-26 已推送 GitHub 并发布 Release，资产 `CatDB_Windows_v2.5.6.exe`）。已存在的 `%APPDATA%\CatDB\shared_draft.json` 不会被新版读取、修改或删除。
 
 ### Tests & Verification
 - 单元测试 70 → **71 条**全部通过（新增 `test_dark_theme_snackbar_and_shared_draft_removed`：校验两端深色 Snackbar 使用深色容器表面、手机操作文字用主色，以及共享草稿协议/入口/API 已完全移除）。

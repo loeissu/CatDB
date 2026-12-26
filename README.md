@@ -7,10 +7,10 @@
 
 ## 📦 下载安装
 
-- **最新 GitHub Release（v2.5.5）**：<https://github.com/loeissu/CatDB/releases/latest>
-- **v2.5.5（GitHub 已发布）**：<https://github.com/loeissu/CatDB/releases/tag/v2.5.5>
-  - 直接下载 Windows 单文件：`CatDB_Windows_v2.5.5.exe`（由 GitHub Actions 在 `windows-latest` 自动跑测试并构建，见 `.github/workflows/build.yml`）。
-- **v2.5.6（当前本地版本，未推送 GitHub）**：在 v2.5.5 基础上仅修复深色模式 Snackbar 提示条发白的问题；v2.6.0 的共享草稿/整段替换功能已按用户要求撤回，本地构建文件为 `CatDB_Windows_v2.5.6.exe`。
+- **最新 GitHub Release（v2.5.6）**：<https://github.com/loeissu/CatDB/releases/latest>
+- **v2.5.6（GitHub 已发布）**：<https://github.com/loeissu/CatDB/releases/tag/v2.5.6>
+  - 直接下载 Windows 单文件：`CatDB_Windows_v2.5.6.exe`（由 GitHub Actions 在 `windows-latest` 自动跑测试并构建，见 `.github/workflows/build.yml`）。
+- **v2.5.6 更新**：在 v2.5.5 基础上仅修复深色模式 Snackbar 提示条发白的问题；v2.6.0 的共享草稿/整段替换功能已按用户要求撤回，未包含在 Release 中。
 
 ---
 
