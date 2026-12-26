@@ -98,6 +98,7 @@ class CatDBTestCase(unittest.TestCase):
             'INPUT_HISTORY': list(srv.INPUT_HISTORY),
             '_history_loaded': srv._history_loaded,
             'INPUT_HISTORY_VERSION': srv.INPUT_HISTORY_VERSION,
+            '_TITLEBAR_STATE': dict(srv._TITLEBAR_STATE),
         }
         self._saved_logs = list(srv.LOG_BUFFER)
         self._history_tmp = tempfile.mkdtemp(prefix='catdb-history-test-')
@@ -814,7 +815,8 @@ class TestV240Fixes(CatDBTestCase):
         # 桌面窗口自适应放大，避免靠压缩间距硬塞
         self.assertIn('min(1040', srv_src)
         self.assertIn('min(780', srv_src)
-        self.assertIn("background_color='#f6fafe'", srv_src)
+        self.assertIn('background_color=_window_bg', srv_src)
+        self.assertIn('_window_bg = TITLEBAR_PALETTE_COLORS', srv_src)
 
     def test_low_latency_sync_scheduler_and_injection(self):
         """低延迟同步：默认 120ms 节流+尾沿；语音听写 composition 可流式；拼音不泄露；退格批量化；TCP_NODELAY。"""
@@ -1126,6 +1128,155 @@ class TestInputHistory(CatDBTestCase):
         self.assertIn('def _run_tray_only_mode():', src)
         self.assertIn("action == 'show_window'", src)
         self.assertIn('_notify_existing_show_window()', src)
+
+
+class TestNativeTitleBarTheme(CatDBTestCase):
+    """v2.5.7：Windows 原生标题栏跟随 CatDB 自己的深浅色/4 套配色。"""
+
+    @staticmethod
+    def _css_block(desk, selector):
+        idx = desk.index(selector)
+        start = desk.index('{', idx)
+        end = desk.index('}', start)
+        return desk[start:end]
+
+    def test_titlebar_palette_colors_match_desktop_css(self):
+        desk = read('www/desktop.html')
+        selectors = {
+            ('light', 'blue'): ':root,\n    html[data-palette="blue"] {',
+            ('light', 'rose'): 'html[data-palette="rose"] {',
+            ('light', 'violet'): 'html[data-palette="violet"] {',
+            ('light', 'green'): 'html[data-palette="green"] {',
+            ('dark', 'blue'): 'html[data-theme="dark"],\n    html[data-theme="dark"][data-palette="blue"] {',
+            ('dark', 'rose'): 'html[data-theme="dark"][data-palette="rose"] {',
+            ('dark', 'violet'): 'html[data-theme="dark"][data-palette="violet"] {',
+            ('dark', 'green'): 'html[data-theme="dark"][data-palette="green"] {',
+        }
+        for (theme, palette), selector in selectors.items():
+            block = self._css_block(desk, selector)
+            bg = re.search(r'--md-background:\s*(#[0-9a-fA-F]{6})\s*;', block).group(1)
+            fg = re.search(r'--md-on-background:\s*(#[0-9a-fA-F]{6})\s*;', block).group(1)
+            self.assertEqual(
+                srv.TITLEBAR_PALETTE_COLORS[palette][theme], (bg.lower(), fg.lower()),
+                '标题栏配色必须与 desktop.html 的 %s/%s token 完全一致' % (theme, palette))
+
+    def test_hex_to_colorref(self):
+        self.assertEqual(srv._hex_to_colorref('#101417'), 0x00171410)
+        self.assertEqual(srv._hex_to_colorref('#dfe3e7'), 0x00E7E3DF)
+        self.assertEqual(srv._hex_to_colorref('f6fafe'), 0x00FEFAF6)
+        for bad in ('', '#12345', 'zzzzzz', None):
+            with self.assertRaises(ValueError):
+                srv._hex_to_colorref(bad)
+
+    def test_dwm_titlebar_attributes_win11_and_win10_fallback(self):
+        calls = []
+
+        def fake_set(hwnd, attr, val):
+            calls.append((hwnd, attr, val))
+            return 0
+
+        res = srv._apply_dwm_titlebar_attributes(
+            0x1234, 'dark', 'blue', build=26300, set_attr=fake_set)
+        self.assertEqual(calls, [
+            (0x1234, 20, 1),        # DWMWA_USE_IMMERSIVE_DARK_MODE
+            (0x1234, 38, 1),        # DWMWA_SYSTEMBACKDROP_TYPE = NONE
+            (0x1234, 35, 0x00171410),  # #101417
+            (0x1234, 36, 0x00E7E3DF),  # #dfe3e7
+        ])
+        self.assertEqual(res, [0, 0, 0, 0])
+
+        calls.clear()
+        srv._apply_dwm_titlebar_attributes(
+            0x1234, 'light', 'blue', build=26300, set_attr=fake_set)
+        self.assertEqual(calls, [
+            (0x1234, 20, 0),
+            (0x1234, 38, 1),
+            (0x1234, 35, 0x00FEFAF6),  # #f6fafe
+            (0x1234, 36, 0x00201C18),  # #181c20
+        ])
+
+        calls.clear()
+        srv._apply_dwm_titlebar_attributes(
+            0x1234, 'dark', 'rose', build=26300, set_attr=fake_set)
+        self.assertEqual(calls[2], (0x1234, 35, 0x00131119))  # #191113
+        self.assertEqual(calls[3], (0x1234, 36, 0x00E0DEEF))  # #efdee0
+
+        calls.clear()
+        srv._apply_dwm_titlebar_attributes(
+            0x1234, 'dark', 'blue', build=19045, set_attr=fake_set)
+        self.assertEqual(calls, [(0x1234, 20, 1)], 'Windows 10 只能设置沉浸式深色，不应调用 Win11 专属属性')
+
+    def test_native_titlebar_apply_uses_window_hwnd(self):
+        with mock.patch.object(srv.platform, 'system', return_value='Windows'), \
+                mock.patch.object(srv, '_gui_window', object()), \
+                mock.patch.object(srv, '_get_gui_window_hwnd', return_value=0x2222), \
+                mock.patch.object(srv, '_apply_dwm_titlebar_attributes',
+                                  return_value=[0, 0, 0, 0]) as apply_attrs, \
+                mock.patch.object(srv, '_install_titlebar_system_hook') as hook:
+            self.assertTrue(srv._apply_native_titlebar_theme('dark', 'violet'))
+            apply_attrs.assert_called_once_with(0x2222, 'dark', 'violet')
+            hook.assert_called_once()
+            self.assertEqual(srv._TITLEBAR_STATE, {'theme': 'dark', 'palette': 'violet'})
+        with mock.patch.object(srv.platform, 'system', return_value='Linux'):
+            self.assertFalse(srv._apply_native_titlebar_theme('dark', 'violet'))
+
+    def test_get_gui_window_hwnd_supports_pythonnet_intptr(self):
+        """pythonnet 的 System.IntPtr 不支持 int()，必须调用 ToInt64() 取 HWND。"""
+        class FakeIntPtr:
+            def ToInt64(self):
+                return 0x4444
+
+        class FakeNative:
+            Handle = FakeIntPtr()
+
+        class FakeWindow:
+            native = FakeNative()
+
+        with mock.patch.object(srv, '_gui_window', FakeWindow()):
+            self.assertEqual(srv._get_gui_window_hwnd(), 0x4444)
+
+    def test_sync_desktop_titlebar_api_and_theme_toggle(self):
+        api = srv.WebviewAPI()
+        with mock.patch.object(srv, '_apply_native_titlebar_theme', return_value=True) as apply_native:
+            r = api.sync_desktop_titlebar('dark', 'violet')
+            self.assertTrue(r['success'])
+            self.assertEqual((r['theme'], r['palette']), ('dark', 'violet'))
+            self.assertTrue(r['applied'])
+            apply_native.assert_called_once_with('dark', 'violet')
+            r2 = api.sync_desktop_titlebar('invalid', 'rose')
+            self.assertFalse(r2['success'])
+            apply_native.assert_called_once()
+            r3 = api.sync_desktop_titlebar('light', 'unknown-palette')
+            self.assertTrue(r3['success'])
+            self.assertEqual(r3['palette'], 'blue', '未知配色回退到默认蓝色')
+            self.assertEqual(apply_native.call_args_list[-1].args, ('light', 'blue'))
+        with mock.patch.object(srv, 'update_catdb_config') as upd, \
+                mock.patch.object(srv, '_apply_native_titlebar_theme', return_value=True) as apply_native2:
+            r4 = api.set_desktop_theme('light')
+            self.assertTrue(r4['success'])
+            upd.assert_called_once_with(desktop_theme='light')
+            apply_native2.assert_called_once_with(theme='light')
+
+    def test_titlebar_wiring_in_desktop_and_server(self):
+        desk = read('www/desktop.html')
+        src = read('server.py')
+        for token in ('function syncDesktopTitlebar()',
+                      'sync_desktop_titlebar(theme, palette)',
+                      'window.pywebview.api.sync_desktop_titlebar(theme, palette)'):
+            self.assertIn(token, desk)
+        self.assertGreaterEqual(desk.count('syncDesktopTitlebar();'), 4)
+        self.assertIn("window.addEventListener('pywebviewready', refreshNow);", desk)
+        self.assertIn('function loadServerTheme()', desk)
+        self.assertIn("window.addEventListener('pywebviewready', loadServerTheme);", desk)
+        self.assertIn('if (!getL() && r && r.success', desk)
+        for token in ('def sync_desktop_titlebar(self, theme, palette):',
+                      '_apply_dwm_titlebar_attributes(hwnd, theme, palette)',
+                      '_install_titlebar_system_hook()',
+                      'SystemEvents.UserPreferenceChanged +=',
+                      'handle.ToInt64()',
+                      '_apply_native_titlebar_theme(theme=theme)',
+                      'background_color=_window_bg'):
+            self.assertIn(token, src)
 
 
 if __name__ == '__main__':

@@ -871,7 +871,7 @@
     <div class="brand">
         <span class="logo">🐱</span>
         <span class="name">豆包喵喵</span>
-        <span class="ver" id="verTag">v2.5.6</span>
+        <span class="ver" id="verTag">v2.5.7</span>
     </div>
     <span class="state-pill" id="statePill"><span class="dot"></span><span id="stateText">正在连接…</span></span>
     <div class="meta">
@@ -1050,6 +1050,18 @@ const $ = id => document.getElementById(id);
 function bridgeReady() { return !!(window.pywebview && window.pywebview.api); }
 function inFile()     { return location.protocol === 'file:'; }
 
+/* 把桌面端当前深浅色/配色同步给 pywebview 原生标题栏（普通浏览器下无操作） */
+function syncDesktopTitlebar() {
+    if (!bridgeReady() || typeof window.pywebview.api.sync_desktop_titlebar !== 'function') return;
+    const root = document.documentElement;
+    const theme = root.dataset.theme === 'dark' ? 'dark' : 'light';
+    const palette = root.dataset.palette || 'blue';
+    try {
+        const ret = window.pywebview.api.sync_desktop_titlebar(theme, palette);
+        if (ret && typeof ret.catch === 'function') ret.catch(function () {});
+    } catch (e) {}
+}
+
 async function httpBackend(method, ...args) {
     const map = {
         get_service_status: () => fetchJson('/api/status'),
@@ -1092,7 +1104,7 @@ async function postAction(body) {
 
 /* ---------- 状态 ---------- */
 let S = { running: false, port: 0, ip: '', ips: [], touchpad_enabled: true, hotkey: 'f9',
-          auto_start: false, version: '2.5.6', input_mode: 'unicode', live_typing: '', live_typing_ts: 0,
+          auto_start: false, version: '2.5.7', input_mode: 'unicode', live_typing: '', live_typing_ts: 0,
           auth_token: '', connect_url: '', clients: 0 };
 let curIP = '';
 let toastTimer = null;
@@ -1126,7 +1138,7 @@ function renderStatus() {
         : '服务未启动';
     $('topIp').textContent = S.ip || '—';
     $('topPort').textContent = on ? String(S.port) : '—';
-    $('verTag').textContent = 'v' + (S.version || '2.5.6');
+    $('verTag').textContent = 'v' + (S.version || '2.5.7');
     const btn = $('powerBtn');
     btn.textContent = on ? '停止服务' : '启动服务';
     btn.classList.toggle('stop', on);
@@ -1535,25 +1547,35 @@ $('quitBtn').onclick = async () => {
         const next = cur === 'dark' ? 'light' : 'dark';
         setL(next);
         apply(next);
+        syncDesktopTitlebar();
         if (bridgeReady()) { try { window.pywebview.api.set_desktop_theme(next); } catch (e) {} }
         toast(next === 'dark' ? '已切换深色模式' : '已切换浅色模式');
     }
     $('themeBtn').addEventListener('click', toggle);
-    if (mq) mq.addEventListener('change', () => { if (!getL()) apply(); });
-    // 本地记忆优先；无记忆且桥接可用时读服务端配置（重启/换端口不丢）
+    if (mq) mq.addEventListener('change', () => { if (!getL()) { apply(); syncDesktopTitlebar(); } });
+    // pywebview 桥接就绪后读取服务端保存的主题（private_mode 下 localStorage 每次启动会被清空，
+    // 不能只在页面脚本执行瞬间判断 bridgeReady()，否则已保存的深色主题会丢失）
+    function loadServerTheme() {
+        if (!bridgeReady()) return;
+        try {
+            window.pywebview.api.get_desktop_theme().then(r => {
+                if (!getL() && r && r.success && (r.theme === 'dark' || r.theme === 'light')) {
+                    apply(r.theme);
+                    setL(r.theme);
+                }
+                syncDesktopTitlebar();
+            });
+        } catch (e) {}
+    }
     const t = getL();
     if (t === 'dark' || t === 'light') {
         apply(t);
-    } else if (bridgeReady()) {
-        apply(sysTheme());
-        try {
-            window.pywebview.api.get_desktop_theme().then(r => {
-                if (r && r.success && (r.theme === 'dark' || r.theme === 'light')) { apply(r.theme); setL(r.theme); }
-            });
-        } catch (e) {}
     } else {
-        apply();
+        apply(sysTheme());
     }
+    syncDesktopTitlebar();
+    window.addEventListener('pywebviewready', loadServerTheme);
+    loadServerTheme();
 })();
 
 /* ---------- 轮询 ---------- */
@@ -1581,7 +1603,7 @@ async function pollStatus() {
 }
 function refreshNow() { pollStatus(); pollLogs(); }
 
-// pywebview 桥接注入完成后立刻刷新（此前轮询在 file:// 下为空转）
+// pywebview 桥接注入完成后立刻刷新（此前轮询在 file:// 下为空转）；标题栏由 loadServerTheme 同步
 window.addEventListener('pywebviewready', refreshNow);
 document.addEventListener('DOMContentLoaded', refreshNow);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshNow(); });
@@ -1610,10 +1632,12 @@ setInterval(pollLogs, 1500);
             const p = b.dataset.palette;
             try { localStorage.setItem(KEY, p); } catch (e) {}
             apply(p);
+            syncDesktopTitlebar();
             toast('主题颜色已切换');
         });
     });
     apply(getL() || 'blue');
+    syncDesktopTitlebar();
 })();
 </script>
 </body>

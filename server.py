@@ -70,7 +70,7 @@ try:
 except ImportError:
     webview = None
 
-__version__ = "2.5.6"
+__version__ = "2.5.7"
 
 # 兼容 Windows 打包后控制台默认 GBK 编码，避免输出 emoji 时 UnicodeEncodeError
 try:
@@ -2290,6 +2290,178 @@ _allow_exit = False        # 置 True 后放行真正退出（托盘/界面「�
 _SINGLE_INSTANCE_MUTEX = None
 
 
+# ============== 原生标题栏主题（Windows DWM） ==============
+# pywebview 自带的标题栏深浅色只跟随 Windows 系统 AppsUseLightTheme；
+# CatDB 桌面端有独立的深浅色/配色设置，因此在窗口显示、切换主题/配色以及
+# 系统主题变化时，主动把 CatDB 当前主题同步给 Windows 原生标题栏。
+TITLEBAR_PALETTE_COLORS = {
+    'rose': {
+        'light': ('#fff8f7', '#22191b'),
+        'dark': ('#191113', '#efdee0'),
+    },
+    'blue': {
+        'light': ('#f6fafe', '#181c20'),
+        'dark': ('#101417', '#dfe3e7'),
+    },
+    'violet': {
+        'light': ('#fdf7ff', '#1d1b20'),
+        'dark': ('#141218', '#e6e0e9'),
+    },
+    'green': {
+        'light': ('#f5fbf4', '#171d19'),
+        'dark': ('#0f1511', '#dee4de'),
+    },
+}
+_TITLEBAR_STATE = {'theme': 'light', 'palette': 'blue'}
+_TITLEBAR_STATE_LOCK = threading.Lock()
+_titlebar_system_hook = None
+_dwm_set_window_attribute_fn = None
+
+
+def _normalize_titlebar_state(theme=None, palette=None):
+    """校验并记录当前标题栏主题/配色；非法值保持原状态。"""
+    if theme not in ('light', 'dark'):
+        theme = None
+    if palette not in TITLEBAR_PALETTE_COLORS:
+        palette = None
+    with _TITLEBAR_STATE_LOCK:
+        if theme is not None:
+            _TITLEBAR_STATE['theme'] = theme
+        if palette is not None:
+            _TITLEBAR_STATE['palette'] = palette
+        return _TITLEBAR_STATE['theme'], _TITLEBAR_STATE['palette']
+
+
+def _hex_to_colorref(value):
+    """#RRGGBB -> Win32 COLORREF（0x00BBGGRR，低字节为 R）。"""
+    v = str(value or '').strip().lstrip('#')
+    if len(v) != 6:
+        raise ValueError('invalid hex color: %r' % (value,))
+    try:
+        r, g, b = int(v[0:2], 16), int(v[2:4], 16), int(v[4:6], 16)
+    except ValueError:
+        raise ValueError('invalid hex color: %r' % (value,))
+    return r | (g << 8) | (b << 16)
+
+
+def _dwm_set_window_attribute(hwnd, attr, value):
+    """调用 DwmSetWindowAttribute(hwnd, attr, &DWORD(value), 4)。"""
+    global _dwm_set_window_attribute_fn
+    import ctypes
+    from ctypes import wintypes
+    if _dwm_set_window_attribute_fn is None:
+        fn = ctypes.WinDLL('dwmapi', use_last_error=True).DwmSetWindowAttribute
+        fn.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        fn.restype = ctypes.c_long
+        _dwm_set_window_attribute_fn = fn
+    val = ctypes.c_uint(int(value) & 0xFFFFFFFF)
+    return int(_dwm_set_window_attribute_fn(
+        wintypes.HWND(int(hwnd)), wintypes.DWORD(int(attr)),
+        ctypes.cast(ctypes.pointer(val), ctypes.c_void_p), 4))
+
+
+def _apply_dwm_titlebar_attributes(hwnd, theme, palette, build=None, set_attr=None):
+    """把 CatDB 主题写入 Windows 原生标题栏；返回各次 DWM 调用的 HRESULT 列表。"""
+    if set_attr is None:
+        set_attr = _dwm_set_window_attribute
+    if build is None:
+        try:
+            build = int(sys.getwindowsversion().build)
+        except Exception:
+            build = 0
+    dark = theme == 'dark'
+    results = [set_attr(hwnd, 20, 1 if dark else 0)]  # DWMWA_USE_IMMERSIVE_DARK_MODE
+    if build >= 22000:  # Windows 11 22000+ 支持精确指定标题栏/标题文字颜色
+        colors = TITLEBAR_PALETTE_COLORS.get(palette, TITLEBAR_PALETTE_COLORS['blue'])
+        bg, fg = colors['dark' if dark else 'light']
+        # 关闭云母（NONE）再指定纯色，避免 pywebview 深色模式默认开启 Mica 导致色差
+        results.append(set_attr(hwnd, 38, 1))  # DWMWA_SYSTEMBACKDROP_TYPE
+        results.append(set_attr(hwnd, 35, _hex_to_colorref(bg)))  # DWMWA_CAPTION_COLOR
+        results.append(set_attr(hwnd, 36, _hex_to_colorref(fg)))  # DWMWA_TEXT_COLOR
+    return results
+
+
+def _system_apps_use_dark_theme():
+    try:
+        import winreg
+        with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize') as key:
+            val, _ = winreg.QueryValueEx(key, 'AppsUseLightTheme')
+            return int(val) == 0
+    except Exception:
+        return False
+
+
+def _initial_desktop_theme():
+    """启动时预估桌面端主题：优先已保存配置，否则跟随 Windows 应用主题。"""
+    try:
+        t = str(load_catdb_config().get('desktop_theme') or '').strip().lower()
+        if t in ('light', 'dark'):
+            return t
+    except Exception:
+        pass
+    return 'dark' if _system_apps_use_dark_theme() else 'light'
+
+
+def _get_gui_window_hwnd():
+    w = _gui_window
+    if w is None:
+        return None
+    native = getattr(w, 'native', None)
+    if native is None:
+        return None
+    try:
+        handle = native.Handle
+        # pythonnet 的 System.IntPtr 不支持 int()，需显式 ToInt64()；兼容普通 int
+        try:
+            hwnd = int(handle.ToInt64())
+        except AttributeError:
+            hwnd = int(handle)
+        return hwnd if hwnd else None
+    except Exception as e:
+        logger.debug('获取主窗口 HWND 失败: %s', e)
+        return None
+
+
+def _install_titlebar_system_hook():
+    """监听 Windows 系统主题变化：pywebview 的监听会按系统主题改写标题栏，
+    这里在它之后重新写回 CatDB 自己的主题（后订阅先/后顺序由 .NET 事件保证按序调用）。"""
+    global _titlebar_system_hook
+    if platform.system() != 'Windows' or _titlebar_system_hook is not None:
+        return
+    try:
+        from Microsoft.Win32 import SystemEvents
+
+        def _on_user_preference_changed(sender, args):
+            try:
+                _apply_native_titlebar_theme()
+            except Exception:
+                pass
+
+        _titlebar_system_hook = _on_user_preference_changed
+        SystemEvents.UserPreferenceChanged += _titlebar_system_hook
+    except Exception as e:
+        logger.debug('标题栏系统主题监听安装失败（不影响切换与启动同步）: %s', e)
+
+
+def _apply_native_titlebar_theme(theme=None, palette=None):
+    """把 CatDB 当前主题/配色应用到原生窗口标题栏；非 Windows/无窗口返回 False。"""
+    theme, palette = _normalize_titlebar_state(theme, palette)
+    if platform.system() != 'Windows' or _gui_window is None:
+        return False
+    hwnd = _get_gui_window_hwnd()
+    if not hwnd:
+        return False
+    try:
+        results = _apply_dwm_titlebar_attributes(hwnd, theme, palette)
+    except Exception as e:
+        logger.debug('设置窗口标题栏主题失败: %s', e)
+        return False
+    _install_titlebar_system_hook()
+    return bool(results and results[0] >= 0)
+
+
 def _on_gui_window_closing():
     """窗口关闭拦截：点 X → 取消关闭、隐藏到系统托盘继续运行；
     仅当 _allow_exit=True（用户从托盘或界面选择「退出」）时才放行真正关闭。"""
@@ -2734,8 +2906,26 @@ class WebviewAPI:
         if theme not in ('light', 'dark'):
             return {"success": False, "error": "theme must be light/dark"}
         update_catdb_config(desktop_theme=theme)
+        try:
+            _apply_native_titlebar_theme(theme=theme)
+        except Exception as e:
+            logger.debug('切换桌面主题时同步标题栏失败: %s', e)
         logger.info('桌面主题：%s', '深色' if theme == 'dark' else '浅色')
         return {"success": True, "theme": theme}
+
+    def sync_desktop_titlebar(self, theme, palette):
+        """桌面端把当前深浅色/配色同步到 Windows 原生标题栏。"""
+        theme = str(theme or '').strip().lower()
+        palette = str(palette or '').strip().lower()
+        if theme not in ('light', 'dark'):
+            return {"success": False, "error": "theme must be light/dark"}
+        if palette not in TITLEBAR_PALETTE_COLORS:
+            palette = 'blue'
+        applied = _apply_native_titlebar_theme(theme, palette)
+        logger.info('原生标题栏主题：%s / %s%s', theme, palette,
+                    '' if applied else '（未应用：非 Windows / 无桌面窗口或 DWM 调用失败）')
+        return {"success": True, "theme": theme, "palette": palette,
+                "applied": bool(applied)}
 
     def copy_to_clipboard(self, text):
         try:
@@ -3141,9 +3331,13 @@ def splash_close():
 
 
 def _on_main_window_shown():
-    """主窗口真正显示：进度条到 100% 并关闭"""
+    """主窗口真正显示：进度条到 100% 并关闭；同步原生标题栏主题"""
     splash_set(100, '启动完成')
     splash_close()
+    try:
+        _apply_native_titlebar_theme()
+    except Exception as e:
+        logger.debug('主窗口显示时同步标题栏主题失败: %s', e)
 
 
 # ============== 单实例检测（防多开） ==============
@@ -3235,6 +3429,9 @@ def run_gui_mode(minimized=False):
                 _win_w, _win_h = 1040, 780
         except Exception:
             _win_w, _win_h = 1040, 780
+        _initial_theme = _initial_desktop_theme()
+        _normalize_titlebar_state(theme=_initial_theme, palette='blue')
+        _window_bg = TITLEBAR_PALETTE_COLORS['blue'][_initial_theme][0]
         _gui_window = webview.create_window(
             "豆包喵喵",
             url,
@@ -3243,7 +3440,7 @@ def run_gui_mode(minimized=False):
             min_size=(900, 620),
             resizable=True,
             js_api=webview_api,
-            background_color='#f6fafe',
+            background_color=_window_bg,
             hidden=bool(minimized),
             focus=not bool(minimized),
         )

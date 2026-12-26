@@ -1,5 +1,27 @@
 # Changelog
 
+## [2.5.7] - 2026-12-26
+
+### Fixed（Windows 原生标题栏跟随 CatDB 深浅色与 4 套配色）
+- **根因**：桌面端用 pywebview 6.2.1 承载，其 WinForms 后端只在启动/系统主题变化时读取 Windows `AppsUseLightTheme` 设置 `DWMWA_USE_IMMERSIVE_DARK_MODE`，并不知道 CatDB 自己的 `desktop_theme` / `desktopPalette`；因此 Windows 浅色 + CatDB 深色时，顶部原生标题栏仍是白色，与 `#101417` 深色本体割裂。
+- **实现（采用方案 B：保留原生窗口能力，精确同色）**：
+  - `server.py` 新增 `TITLEBAR_PALETTE_COLORS`（与 `www/desktop.html` 里 4 套配色 × 浅/深共 8 组 `--md-background` / `--md-on-background` token 完全一致）与 DWM 封装：设置 `DWMWA_USE_IMMERSIVE_DARK_MODE`(20) 跟随深浅色；Windows 11 Build 22000+ 额外设置 `DWMWA_SYSTEMBACKDROP_TYPE=1`(38，关闭云母避免色差)、`DWMWA_CAPTION_COLOR`(35)、`DWMWA_TEXT_COLOR`(36)，让标题栏与本体同色、标题文字与本体文字同色；Windows 10 自动回退为只设 20 的深色模式。
+  - 64 位安全的 `DwmSetWindowAttribute` ctypes 声明（`HWND`/`DWORD`/`c_void_p`，`COLORREF` 按 BGR 转换）；非 Windows、无原生窗口或旧系统调用失败时安全忽略，不影响任何现有功能。
+  - 桌面页新增 `syncDesktopTitlebar()`，在页面初始化、`pywebviewready`、切换深浅色、切换 4 套配色时调用 JS API `sync_desktop_titlebar(theme, palette)`；`set_desktop_theme()` 也会立即应用标题栏主题，避免快照竞态。
+  - 订阅 `Microsoft.Win32.SystemEvents.UserPreferenceChanged`：Windows/system 主题变化时 pywebview 自带的监听会先按系统主题改写标题栏，随后再恢复为 CatDB 自己的主题；最小化到托盘/隐藏窗口恢复后仍保持。
+  - 桌面窗口 `create_window(background_color=...)` 按已保存主题动态选择深色 `#101417` / 浅色 `#f6fafe`，避免深色模式启动瞬间闪白；页面加载后再按实际配色精调标题栏。
+  - 同时修复 `pythonnet` 的 `System.IntPtr` 不支持 `int()` 导致取不到窗口句柄的问题（改用 `Handle.ToInt64()`）；并修复 pywebview 注入晚于页面脚本时已保存的桌面深浅色配置未在启动时回填（`pywebviewready` 后读取服务端 `desktop_theme`，避免深色用户重启后回落浅色）。
+  - 不采用无边框自绘标题栏，完整保留原生拖动、贴边分屏、最小化/最大化/关闭、任务栏和深色任务栏预览行为。
+
+### Tests & Verification
+- 单元测试 71 → **78 条**全部通过（新增 `TestNativeTitleBarTheme` 7 条：8 组标题栏颜色与 `desktop.html` CSS token 逐项比对、`COLORREF` 转换、Win11 深/浅色 DWM 属性序列与 Win10 回退、原生窗口 HWND 应用、pythonnet `IntPtr.ToInt64()` 兼容、`sync_desktop_titlebar`/`set_desktop_theme` API 校验与回退、前后端接线检查）。
+- 本地构建与真机像素验收（Windows 11 Build 26300；系统 `AppsUseLightTheme=1`，CatDB `desktop_theme=dark`；本地 EXE 83,749,356 字节，SHA256 `315e615e3b11ad1bd6213c9eef93618e73ba5ca115c9654a51786bd59ec316c9`）：
+  - 启动即按配置进入深色：DWM attr20=1、attr38=1，标题栏与本体顶栏均为 `(16,20,23)`=#101417，标题文字抗锯齿像素对应 #dfe3e7；
+  - 切浅色：attr20=0，标题栏/本体均 `(246,250,254)`=#f6fafe，文字对应 #181c20；切回深色恢复；
+  - 深色 + 山茶配色：标题栏与本体均 `(25,17,19)`=#191113，文字 `(239,222,224)`=#efdee0；恢复远山蓝后回到 #101417；
+  - 广播 `WM_SETTINGCHANGE("ImmersiveColorSet")` 后仍保持 attr20=1 与 #101417，未被系统浅色覆盖；
+  - 日志启动仅输出一条 `原生标题栏主题：dark / blue`，无先浅后深闪烁。详见 `D:\CatDB\build_257\actual_validation_v257.md` 与同目录 4 张实机截图。
+
 ## [2.5.6] - 2026-12-26
 
 ### Fixed（深色模式 Snackbar 提示条发白）
