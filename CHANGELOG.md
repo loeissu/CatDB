@@ -21,6 +21,7 @@
   - 深色 + 山茶配色：标题栏与本体均 `(25,17,19)`=#191113，文字 `(239,222,224)`=#efdee0；恢复远山蓝后回到 #101417；
   - 广播 `WM_SETTINGCHANGE("ImmersiveColorSet")` 后仍保持 attr20=1 与 #101417，未被系统浅色覆盖；
   - 日志启动仅输出一条 `原生标题栏主题：dark / blue`，无先浅后深闪烁。详见 `D:\CatDB\build_257\actual_validation_v257.md` 与同目录 4 张实机截图。
+- 2026-12-26 已推送 GitHub 并发布 Release **v2.5.7**（Actions run `51962158195` 成功，78 条单测通过；资产 `CatDB_Windows_v2.5.7.exe`，23,249,514 B，SHA256 `af1c7eb0da26b8680659ffdff1ec9e6cf9c6b121bcde784f6f8cc06026761a93`）。
 
 ## [2.5.6] - 2026-12-26
 

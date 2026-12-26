@@ -7,10 +7,11 @@
 
 ## 📦 下载安装
 
-- **最新 GitHub Release（v2.5.6）**：<https://github.com/loeissu/CatDB/releases/latest>
-- **v2.5.6（GitHub 已发布）**：<https://github.com/loeissu/CatDB/releases/tag/v2.5.6>
-  - 直接下载 Windows 单文件：`CatDB_Windows_v2.5.6.exe`（由 GitHub Actions 在 `windows-latest` 自动跑测试并构建，见 `.github/workflows/build.yml`）。
-- **v2.5.6 更新**：在 v2.5.5 基础上仅修复深色模式 Snackbar 提示条发白的问题；v2.6.0 的共享草稿/整段替换功能已按用户要求撤回，未包含在 Release 中。
+- **最新 GitHub Release（v2.5.7）**：<https://github.com/loeissu/CatDB/releases/latest>
+- **v2.5.7（GitHub 已发布）**：<https://github.com/loeissu/CatDB/releases/tag/v2.5.7>
+  - 直接下载 Windows 单文件：`CatDB_Windows_v2.5.7.exe`（由 GitHub Actions 在 `windows-latest` 自动跑测试并构建，见 `.github/workflows/build.yml`）。
+- **v2.5.7 更新**：在 v2.5.6 基础上让 Windows 原生标题栏跟随 CatDB 自己的深浅色与 4 套配色（Windows 11 与本体同色、Windows 10 回退深色模式），切换即时生效且不被系统主题覆盖；同时修复已保存深色主题启动回填与启动闪白问题。
+- **v2.5.6（上一版）**：修复深色模式 Snackbar 提示条发白；v2.6.0 的共享草稿/整段替换功能已按用户要求撤回，未包含在 Release 中。
 
 ---
 
